@@ -1,9 +1,9 @@
 ; Open Lecture installer for the portable Windows bundle.
 ;
 ; Build from the repository root after packaging/build-windows.sh:
-;   makensis -DVERSION=3.0.1 \
+;   makensis -DVERSION=3.0.2 \
 ;     -DSRCDIR="C:\path\to\dist\OpenLecture" \
-;     -DOUTFILE="C:\path\to\dist\OpenLecture-Setup-3.0.1.exe" \
+;     -DOUTFILE="C:\path\to\dist\OpenLecture-Setup-3.0.2.exe" \
 ;     packaging/windows/openlecture.nsi
 
 Unicode true
@@ -12,7 +12,7 @@ RequestExecutionLevel admin
 CRCCheck on
 
 !ifndef VERSION
-  !define VERSION "3.0.1"
+  !define VERSION "3.0.2"
 !endif
 !ifndef SRCDIR
   !define SRCDIR "dist\OpenLecture"

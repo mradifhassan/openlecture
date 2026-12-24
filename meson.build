@@ -1,6 +1,6 @@
 # Open Lecture — native GTK4 desktop client for educational YouTube lectures.
 project('openlecture', 'c',
-  version: '3.0.1',
+  version: '3.0.2',
   license: 'AGPL-3.0',
   default_options: [
     'c_std=c11',

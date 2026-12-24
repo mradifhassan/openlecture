@@ -2,7 +2,7 @@
 # Build a Debian/Ubuntu .deb from the current source tree.
 #
 #   ./packaging/build-deb.sh
-#   VERSION=3.0.1 ./packaging/build-deb.sh
+#   VERSION=3.0.2 ./packaging/build-deb.sh
 #
 # Runtime dependencies are read from the linked libraries, so the package stays
 # correct when a distro renames a library package (for example the t64
