@@ -15,12 +15,19 @@
 
 #define CHANNEL_PAGE_SIZE 24
 
+typedef enum {
+    CHANNEL_FETCH_IDLE,
+    CHANNEL_FETCH_INFLIGHT,
+    CHANNEL_FETCH_FAILED,
+} ChannelFetchState;
+
 typedef struct {
     FtApp *app;
     GtkWidget *grid;
     GtkWidget *grid_wrap;
     GtkWidget *status;
     GtkWidget *more_btn;
+    GtkWidget *retry_btn;
     GtkWidget *avatar;
     GtkWidget *name;
     GtkWidget *subs;
@@ -29,20 +36,38 @@ typedef struct {
     GList *videos;      /* owned deep copies (snapshot of the channel catalog) */
     guint shown;
     guint last_rev;
-    gboolean fetch_requested;
+    ChannelFetchState fetch_state;
+    gchar *fetch_error; /* owned */
+    gboolean dead;
+    gint refs;          /* owner + in-flight fetch callbacks */
 
     FtCardPool *pool;
 } ChannelViewData;
+
+typedef struct {
+    ChannelViewData *view;
+    gchar *channel_id;
+} ChannelFetchReq;
+
+static void channel_view_data_unref(ChannelViewData *d);
 
 static void
 channel_view_data_free(gpointer user_data)
 {
     ChannelViewData *d = user_data;
     if (!d) return;
-    ft_card_pool_free(d->pool);
-    g_clear_pointer(&d->channel_id, g_free);
-    g_list_free_full(d->videos, (GDestroyNotify)ft_video_free);
-    g_free(d);
+    d->dead = TRUE;
+    channel_view_data_unref(d);
+}
+
+static void
+channel_fetch_req_free(ChannelFetchReq *req)
+{
+    if (!req) return;
+    g_clear_pointer(&req->channel_id, g_free);
+    if (req->view)
+        channel_view_data_unref(req->view);
+    g_free(req);
 }
 
 static void
@@ -64,11 +89,25 @@ channel_sync(ChannelViewData *d)
     if (d->more_btn)
         gtk_widget_set_visible(d->more_btn, d->shown < total);
     if (d->status) {
-        gchar *txt = total == 0
-            ? g_strdup("No videos cached for this channel yet.")
-            : g_strdup_printf("Showing %u of %u videos", d->shown, total);
+        gchar *txt;
+        if (total == 0) {
+            if (d->fetch_state == CHANNEL_FETCH_INFLIGHT)
+                txt = g_strdup("Loading videos…");
+            else if (d->fetch_state == CHANNEL_FETCH_FAILED)
+                txt = g_strdup("Could not load videos for this channel.");
+            else
+                txt = g_strdup("No videos cached for this channel yet.");
+        } else {
+            txt = g_strdup_printf("Showing %u of %u videos", d->shown, total);
+        }
         gtk_label_set_text(GTK_LABEL(d->status), txt);
         g_free(txt);
+    }
+    if (d->retry_btn) {
+        gboolean show = d->fetch_state == CHANNEL_FETCH_FAILED && total == 0;
+        gtk_widget_set_visible(d->retry_btn, show);
+        if (show && d->fetch_error && *d->fetch_error)
+            gtk_widget_set_tooltip_text(d->retry_btn, d->fetch_error);
     }
 }
 
@@ -108,20 +147,80 @@ channel_reload(ChannelViewData *d)
             d->videos = g_list_append(d->videos, ft_video_copy(l->data));
     }
 
-    d->shown = MIN((guint)CHANNEL_PAGE_SIZE, g_list_length(d->videos));
+    guint total = g_list_length(d->videos);
+    if (d->shown == 0)
+        d->shown = MIN((guint)CHANNEL_PAGE_SIZE, total);
+    else if (d->shown > total)
+        d->shown = total;
     d->last_rev = app->data_revision;
+}
+
+static void
+channel_view_data_unref(ChannelViewData *d)
+{
+    if (!d || --d->refs > 0)
+        return;
+    ft_card_pool_free(d->pool);
+    g_clear_pointer(&d->channel_id, g_free);
+    g_clear_pointer(&d->fetch_error, g_free);
+    g_list_free_full(d->videos, (GDestroyNotify)ft_video_free);
+    g_free(d);
+}
+
+static void
+on_channel_fetch_done(gboolean ok, const gchar *error_message,
+                      gpointer user_data)
+{
+    ChannelFetchReq *req = user_data;
+    ChannelViewData *d = req ? req->view : NULL;
+    if (d && !d->dead && g_app && d->app == g_app &&
+        g_strcmp0(d->channel_id, req->channel_id) == 0) {
+        d->fetch_state = ok ? CHANNEL_FETCH_IDLE : CHANNEL_FETCH_FAILED;
+        g_clear_pointer(&d->fetch_error, g_free);
+        if (!ok)
+            d->fetch_error = g_strdup(error_message ? error_message
+                                                    : "request failed");
+        channel_sync(d);
+    }
+    channel_fetch_req_free(req);
 }
 
 static void
 channel_maybe_fetch(ChannelViewData *d)
 {
-    if (!d->channel_id || !*d->channel_id || d->fetch_requested)
+    if (!d->channel_id || !*d->channel_id ||
+        d->fetch_state == CHANNEL_FETCH_INFLIGHT)
         return;
-    if (g_list_length(d->videos) > 0)
+    if (g_list_length(d->videos) > 0) {
+        if (d->fetch_state == CHANNEL_FETCH_FAILED) {
+            d->fetch_state = CHANNEL_FETCH_IDLE;
+            g_clear_pointer(&d->fetch_error, g_free);
+        }
         return;
+    }
 
-    d->fetch_requested = TRUE;
-    ft_api_fetch_channel_videos(d->app, d->channel_id);
+    d->fetch_state = CHANNEL_FETCH_INFLIGHT;
+    g_clear_pointer(&d->fetch_error, g_free);
+    ChannelFetchReq *req = g_new0(ChannelFetchReq, 1);
+    d->refs++;
+    req->view = d;
+    req->channel_id = g_strdup(d->channel_id);
+    ft_api_fetch_channel_videos_cb(d->app, d->channel_id,
+                                   on_channel_fetch_done, req);
+}
+
+static void
+on_channel_retry_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    ChannelViewData *d = user_data;
+    if (!d || d->dead)
+        return;
+    d->fetch_state = CHANNEL_FETCH_IDLE;
+    g_clear_pointer(&d->fetch_error, g_free);
+    channel_sync(d);
+    channel_maybe_fetch(d);
+    channel_sync(d);
 }
 
 static void
@@ -205,6 +304,7 @@ ft_view_channel_new(FtApp *app, FtChannel *channel)
     gtk_widget_set_margin_top(box, 8);
 
     ChannelViewData *d = g_new0(ChannelViewData, 1);
+    d->refs = 1;
     d->app = app;
     d->channel_id = g_strdup(app->selected_channel_id ? app->selected_channel_id : "");
     d->last_rev = G_MAXUINT;
@@ -270,8 +370,16 @@ ft_view_channel_new(FtApp *app, FtChannel *channel)
     g_signal_connect(d->more_btn, "clicked",
                      G_CALLBACK(on_channel_load_more), d);
 
+    d->retry_btn = gtk_button_new_with_label("Retry");
+    gtk_widget_set_halign(d->retry_btn, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(d->retry_btn, 4);
+    gtk_widget_set_visible(d->retry_btn, FALSE);
+    g_signal_connect(d->retry_btn, "clicked",
+                     G_CALLBACK(on_channel_retry_clicked), d);
+
     gtk_box_append(GTK_BOX(box), header);
     gtk_box_append(GTK_BOX(box), d->status);
+    gtk_box_append(GTK_BOX(box), d->retry_btn);
     gtk_box_append(GTK_BOX(box), scrolled);
     gtk_box_append(GTK_BOX(box), d->more_btn);
 
@@ -303,7 +411,9 @@ ft_view_channel_update(GtkWidget *view, FtApp *app)
     if (channel_changed) {
         g_free(d->channel_id);
         d->channel_id = g_strdup(want);
-        d->fetch_requested = FALSE;
+        d->shown = 0;
+        d->fetch_state = CHANNEL_FETCH_IDLE;
+        g_clear_pointer(&d->fetch_error, g_free);
     }
 
     channel_reload(d);

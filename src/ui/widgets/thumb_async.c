@@ -35,10 +35,20 @@
 typedef struct {
     GtkWidget *picture;    /* strong ref while the fetch is in flight */
     gchar *token;          /* identifies this request on the picture */
+} ThumbWaiter;
+
+typedef struct {
+    gchar *cache_path;     /* owned, dedupe key */
     gchar **urls;          /* NULL-terminated candidates, best first */
-    gchar *cache_path;     /* owned */
+    GCancellable *cancellable;
     GdkPixbuf *pixbuf;     /* written by the worker, read on the main thread */
-} ThumbJob;
+    GList *waiters;        /* ThumbWaiter*; main thread only */
+} ThumbFetch;
+
+/* Main-thread only: cache_path -> ThumbFetch*.  Concurrent requests for the
+ * same image share one worker; entries are removed when the fetch completes
+ * or is cancelled. */
+static GHashTable *g_thumb_inflight = NULL;
 
 /* Never NULL: GtkPicture only reports height-for-width when it has a
  * paintable whose aspect ratio it can use. */
@@ -393,44 +403,78 @@ thumb_decode_bytes_raw(const guint8 *data, gsize len)
     return pixbuf;
 }
 
+static gboolean
+thumb_job_cancelled(GCancellable *cancellable)
+{
+    if (cancellable && g_cancellable_is_cancelled(cancellable))
+        return TRUE;
+    return g_cancellable_is_cancelled(ft_api_shutdown_cancellable());
+}
+
+static int
+thumb_curl_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                    curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return thumb_job_cancelled(clientp) ? 1 : 0;
+}
+
 static void
 thumb_job_worker(GTask *task, gpointer source, gpointer task_data,
                  GCancellable *cancellable)
 {
-    (void)source; (void)cancellable;
-    ThumbJob *job = task_data;
+    (void)source;
+    ThumbFetch *fetch = task_data;
+    ft_api_worker_begin();
 
-    gchar *dir = g_path_get_dirname(job->cache_path);
+    if (thumb_job_cancelled(cancellable))
+        goto done;
+
+    gchar *dir = g_path_get_dirname(fetch->cache_path);
     g_mkdir_with_parents(dir, 0700);
     g_free(dir);
 
-    if (g_file_test(job->cache_path, G_FILE_TEST_EXISTS)) {
-        job->pixbuf = thumb_decode_file(job->cache_path);
-        if (job->pixbuf)
+    if (g_file_test(fetch->cache_path, G_FILE_TEST_EXISTS)) {
+        if (thumb_job_cancelled(cancellable))
+            goto done;
+        fetch->pixbuf = thumb_decode_file(fetch->cache_path);
+        if (fetch->pixbuf)
             goto done;
     }
 
-    if (job->urls && job->urls[0]) {
+    if (fetch->urls && fetch->urls[0]) {
         ft_api_ensure_curl_init();
 
-        for (guint i = 0; job->urls[i] && !job->pixbuf; i++) {
+        for (guint i = 0; fetch->urls[i] && !fetch->pixbuf; i++) {
+            if (thumb_job_cancelled(cancellable))
+                break;
+
             CURL *curl = curl_easy_init();
             if (!curl)
                 continue;
 
             GByteArray *buf = g_byte_array_new();
-            curl_easy_setopt(curl, CURLOPT_URL, job->urls[i]);
+            curl_easy_setopt(curl, CURLOPT_URL, fetch->urls[i]);
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 4000L);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 10000L);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, thumb_write_cb);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                             thumb_curl_progress);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancellable);
             curl_easy_setopt(curl, CURLOPT_USERAGENT,
                              "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0");
 
             CURLcode rc = curl_easy_perform(curl);
             curl_easy_cleanup(curl);
+
+            if (thumb_job_cancelled(cancellable)) {
+                g_byte_array_unref(buf);
+                break;
+            }
 
             if (rc == CURLE_OK && buf->len > 0) {
                 GdkPixbuf *raw = thumb_decode_bytes_raw(buf->data, buf->len);
@@ -440,10 +484,10 @@ thumb_job_worker(GTask *task, gpointer source, gpointer task_data,
                 if (raw && gdk_pixbuf_get_width(raw) < THUMB_MIN_SOURCE_W)
                     g_clear_object(&raw);
 
-                if (raw) {
-                    job->pixbuf = thumb_crop_16_9(raw);
+                if (raw && !thumb_job_cancelled(cancellable)) {
+                    fetch->pixbuf = thumb_crop_16_9(raw);
                     raw = NULL;
-                    g_file_set_contents(job->cache_path,
+                    g_file_set_contents(fetch->cache_path,
                                         (const gchar *)buf->data,
                                         (gssize)buf->len, NULL);
                 }
@@ -454,43 +498,119 @@ thumb_job_worker(GTask *task, gpointer source, gpointer task_data,
     }
 
 done:
-    g_task_return_boolean(task, job->pixbuf != NULL);
+    g_task_return_boolean(task, fetch->pixbuf != NULL);
+    ft_api_worker_end();
 }
 
 static void
-thumb_job_done(GObject *source, GAsyncResult *res, gpointer user_data)
+thumb_fetch_done(GObject *source, GAsyncResult *res, gpointer user_data)
 {
     (void)source;
-    ThumbJob *job = user_data;
+    ThumbFetch *fetch = user_data;
     GError *error = NULL;
 
     g_task_propagate_boolean(G_TASK(res), &error);
     g_clear_error(&error);
 
-    if (job->pixbuf && job->picture) {
-        const gchar *current = g_object_get_data(G_OBJECT(job->picture),
-                                                 "ft-thumb-token");
-        if (g_strcmp0(current, job->token) == 0) {
-            /* GdkPixbuf upload is deprecated in GTK 4.20, but there is no
-             * equivalent for already-decoded thumbnail pixels.  Keep the
-             * compatibility path (and stay warning-free on newer GTK). */
-            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-            GdkTexture *texture = gdk_texture_new_for_pixbuf(job->pixbuf);
-            G_GNUC_END_IGNORE_DEPRECATIONS
-            GdkPaintable *scaled =
-                ft_thumb_fixed_paintable_new(GDK_PAINTABLE(texture));
-            gtk_picture_set_paintable(GTK_PICTURE(job->picture), scaled);
-            g_object_unref(scaled);
-            g_object_unref(texture);
+    if (g_thumb_inflight &&
+        g_hash_table_lookup(g_thumb_inflight, fetch->cache_path) == fetch)
+        g_hash_table_remove(g_thumb_inflight, fetch->cache_path);
+
+    gboolean shutting_down = ft_api_is_shutting_down();
+    for (GList *l = fetch->waiters; l; l = l->next) {
+        ThumbWaiter *waiter = l->data;
+        if (!waiter->picture)
+            continue;
+
+        const gchar *pending = g_object_get_data(G_OBJECT(waiter->picture),
+                                                 "ft-thumb-pending-path");
+        if (g_strcmp0(pending, fetch->cache_path) == 0)
+            g_object_set_data(G_OBJECT(waiter->picture),
+                              "ft-thumb-pending-path", NULL);
+
+        if (!shutting_down && fetch->pixbuf) {
+            const gchar *current = g_object_get_data(G_OBJECT(waiter->picture),
+                                                     "ft-thumb-token");
+            if (g_strcmp0(current, waiter->token) == 0) {
+                /* GdkPixbuf upload is deprecated in GTK 4.20, but there is no
+                 * equivalent for already-decoded thumbnail pixels.  Keep the
+                 * compatibility path (and stay warning-free on newer GTK). */
+                G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+                GdkTexture *texture =
+                    gdk_texture_new_for_pixbuf(fetch->pixbuf);
+                G_GNUC_END_IGNORE_DEPRECATIONS
+                GdkPaintable *scaled =
+                    ft_thumb_fixed_paintable_new(GDK_PAINTABLE(texture));
+                gtk_picture_set_paintable(GTK_PICTURE(waiter->picture), scaled);
+                g_object_unref(scaled);
+                g_object_unref(texture);
+            }
+        } else if (!shutting_down) {
+            /* No image: clear the token/request key so a later set_video()
+             * with the same id/URL can retry instead of being skipped as a
+             * duplicate of a failed request. */
+            const gchar *current = g_object_get_data(G_OBJECT(waiter->picture),
+                                                     "ft-thumb-token");
+            if (g_strcmp0(current, waiter->token) == 0) {
+                g_object_set_data(G_OBJECT(waiter->picture),
+                                  "ft-thumb-token", NULL);
+                g_object_set_data(G_OBJECT(waiter->picture),
+                                  "ft-thumb-request-key", NULL);
+            }
+        }
+        g_clear_object(&waiter->picture);
+        g_free(waiter->token);
+        g_free(waiter);
+    }
+    g_list_free(fetch->waiters);
+
+    g_clear_object(&fetch->pixbuf);
+    g_clear_object(&fetch->cancellable);
+    g_strfreev(fetch->urls);
+    g_free(fetch->cache_path);
+    g_free(fetch);
+}
+
+/* Remove a picture from any in-flight fetch.  Cancels the worker when no
+ * other picture is waiting on the same image. */
+static void
+thumb_picture_detach(GtkWidget *picture)
+{
+    if (!g_thumb_inflight)
+        return;
+    const gchar *pending = g_object_get_data(G_OBJECT(picture),
+                                             "ft-thumb-pending-path");
+    if (!pending)
+        return;
+    gchar *path = g_strdup(pending);
+    g_object_set_data(G_OBJECT(picture), "ft-thumb-pending-path", NULL);
+
+    ThumbFetch *fetch = g_hash_table_lookup(g_thumb_inflight, path);
+    if (fetch) {
+        for (GList *l = fetch->waiters; l; ) {
+            GList *next = l->next;
+            ThumbWaiter *waiter = l->data;
+            if (waiter->picture == picture) {
+                fetch->waiters = g_list_delete_link(fetch->waiters, l);
+                g_clear_object(&waiter->picture);
+                g_free(waiter->token);
+                g_free(waiter);
+            }
+            l = next;
+        }
+        if (!fetch->waiters) {
+            g_cancellable_cancel(fetch->cancellable);
+            g_hash_table_remove(g_thumb_inflight, path);
         }
     }
+    g_free(path);
+}
 
-    g_clear_object(&job->pixbuf);
-    g_clear_object(&job->picture);
-    g_free(job->token);
-    g_strfreev(job->urls);
-    g_free(job->cache_path);
-    g_free(job);
+static void
+thumb_picture_on_destroy(GtkWidget *picture, gpointer user_data)
+{
+    (void)user_data;
+    thumb_picture_detach(picture);
 }
 
 gchar *
@@ -502,6 +622,14 @@ ft_thumb_best_url(const gchar *video_id, const gchar *url)
     return best;
 }
 
+gboolean
+ft_thumb_async_picture_has_request(GtkWidget *picture)
+{
+    if (!picture || !GTK_IS_PICTURE(picture))
+        return FALSE;
+    return g_object_get_data(G_OBJECT(picture), "ft-thumb-token") != NULL;
+}
+
 void
 ft_thumb_async_load_picture(GtkWidget *picture, const gchar *video_id,
                             const gchar *url)
@@ -511,23 +639,70 @@ ft_thumb_async_load_picture(GtkWidget *picture, const gchar *video_id,
 
     static guint request_counter = 0;
 
-    ThumbJob *job = g_new0(ThumbJob, 1);
-    job->picture = g_object_ref(picture);
-    job->token = g_strdup_printf("%s#%u", video_id ? video_id : "",
-                                 ++request_counter);
-    job->urls = thumb_resolve_urls(video_id, url);
-    job->cache_path = thumb_cache_path(
-        video_id, job->urls && job->urls[0] ? job->urls[0] : NULL);
+    gchar *request_key = g_strdup_printf("%s|%s",
+                                         video_id ? video_id : "",
+                                         url ? url : "");
+    const gchar *prev_key = g_object_get_data(G_OBJECT(picture),
+                                              "ft-thumb-request-key");
+    if (g_strcmp0(prev_key, request_key) == 0 &&
+        g_object_get_data(G_OBJECT(picture), "ft-thumb-token")) {
+        g_free(request_key);
+        return;
+    }
+
+    /* Cancel any fetch for a different image on this recycled card. */
+    thumb_picture_detach(picture);
+
+    if (!g_object_get_data(G_OBJECT(picture), "ft-thumb-destroy-hooked")) {
+        g_signal_connect(picture, "destroy",
+                         G_CALLBACK(thumb_picture_on_destroy), NULL);
+        g_object_set_data(G_OBJECT(picture), "ft-thumb-destroy-hooked",
+                          GINT_TO_POINTER(1));
+    }
+
+    ThumbWaiter *waiter = g_new0(ThumbWaiter, 1);
+    waiter->picture = g_object_ref(picture);
+    waiter->token = g_strdup_printf("%s#%u", video_id ? video_id : "",
+                                    ++request_counter);
 
     /* Publish the token first so an in-flight request for the previous video
      * is discarded.  The placeholder keeps a recycled card from showing that
      * video and keeps the aspect-ratio measurement valid. */
     g_object_set_data_full(G_OBJECT(picture), "ft-thumb-token",
-                           g_strdup(job->token), g_free);
+                           g_strdup(waiter->token), g_free);
+    g_object_set_data_full(G_OBJECT(picture), "ft-thumb-request-key",
+                           request_key, g_free);
     gtk_picture_set_paintable(GTK_PICTURE(picture), ft_thumb_placeholder());
 
-    GTask *task = g_task_new(NULL, NULL, thumb_job_done, job);
-    g_task_set_task_data(task, job, NULL);   /* freed in thumb_job_done */
+    if (!g_thumb_inflight) {
+        g_thumb_inflight = g_hash_table_new(g_str_hash, g_str_equal);
+    }
+
+    gchar **urls = thumb_resolve_urls(video_id, url);
+    gchar *cache_path = thumb_cache_path(
+        video_id, urls && urls[0] ? urls[0] : NULL);
+
+    ThumbFetch *fetch = g_hash_table_lookup(g_thumb_inflight, cache_path);
+    if (fetch) {
+        fetch->waiters = g_list_append(fetch->waiters, waiter);
+        g_object_set_data_full(G_OBJECT(picture), "ft-thumb-pending-path",
+                               g_strdup(cache_path), g_free);
+        g_strfreev(urls);
+        g_free(cache_path);
+        return;
+    }
+
+    fetch = g_new0(ThumbFetch, 1);
+    fetch->cache_path = cache_path;
+    fetch->urls = urls;
+    fetch->cancellable = g_cancellable_new();
+    fetch->waiters = g_list_append(NULL, waiter);
+    g_hash_table_insert(g_thumb_inflight, g_strdup(cache_path), fetch);
+    g_object_set_data_full(G_OBJECT(picture), "ft-thumb-pending-path",
+                           g_strdup(cache_path), g_free);
+
+    GTask *task = g_task_new(NULL, fetch->cancellable, thumb_fetch_done, fetch);
+    g_task_set_task_data(task, fetch, NULL);   /* freed in thumb_fetch_done */
     g_task_run_in_thread(task, thumb_job_worker);
     g_object_unref(task);
 }

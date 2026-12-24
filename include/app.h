@@ -23,6 +23,20 @@ typedef enum {
     FT_VIEW_ISOLATED,
 } FtView;
 
+typedef struct {
+    FtView active_view;
+    gchar *selected_channel_id;
+    FtPlaylist *selected_playlist;   /* owned copy */
+    FtVideo *watch_video;            /* owned copy */
+    gchar *channel_tab;
+    gchar *search_query;
+    gchar *isolated_video_id;
+    FtVideo *isolated_video_data;    /* owned copy */
+    gchar *feed_filter;
+    FtView search_origin;
+    gboolean search_origin_valid;
+} FtNavSnapshot;
+
 typedef struct _FtApp {
     GtkApplication *app;
     GtkApplicationWindow *window;
@@ -55,6 +69,8 @@ typedef struct _FtApp {
 
     FtVideo *watch_video;           /* owned */
     GList *watch_history_stack;     /* list of FtVideo* (borrowed refs) */
+    GList *nav_back_stack;          /* list of FtNavSnapshot* (owned) */
+    GList *user_playlists;          /* list of FtPlaylist* (owned, persisted) */
     gboolean description_expanded;
 
     gboolean playlist_autoplay;
@@ -127,6 +143,12 @@ void ft_app_foreach_cached_playlist(FtApp *app, FtPlaylistVisitFunc func,
 /* Owned deep copies, or NULL when not found. */
 FtVideo *ft_app_lookup_video_copy(FtApp *app, const gchar *video_id);
 FtPlaylist *ft_app_find_playlist_for_video(FtApp *app, const gchar *video_id);
+
+/* User playlist persistence: save (insert/replace), delete and query.  All
+ * update the in-memory user_playlists list and the on-disk store. */
+gboolean ft_app_save_user_playlist(FtApp *app, FtPlaylist *playlist);
+gboolean ft_app_delete_user_playlist(FtApp *app, const gchar *playlist_id);
+gboolean ft_app_is_user_playlist(FtApp *app, const gchar *playlist_id);
 
 /* Fills a playlist's child entries from the catalog, inheriting any missing
  * playlist-level channel or artwork from the first valid child.  Idempotent. */

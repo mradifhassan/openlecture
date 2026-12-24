@@ -102,6 +102,13 @@ typedef struct {
     GtkWidget *queue_sub;
     GtkWidget *queue_list;
     GtkWidget *queue_scrolled;  /* scrolls the active row to the top */
+    GtkWidget *autoplay_toggle;
+    GtkWidget *repeat_toggle;
+    GtkWidget *shuffle_toggle;
+    gboolean sidebar_syncing;
+    GHashTable *shuffle_played; /* ids visited in the current shuffle cycle */
+    gchar *shuffle_playlist_id; /* playlist the shuffle state belongs to */
+    gchar *next_item_id;        /* cached shuffle choice shared with prefetch */
     guint queue_scroll_tick;    /* pending one-shot tick callback id */
     guint queue_scroll_attempts;
     GtkWidget *related_panel;
@@ -113,6 +120,9 @@ typedef struct {
     guint volume_save_timer;  /* debounces volume persistence */
     gint64 history_saved_us;  /* monotonic time of the last history write */
     gdouble history_saved_pos;
+    gdouble last_pos;          /* last-known position/duration snapshot */
+    gdouble last_dur;
+    gboolean progress_valid;   /* snapshot usable even after player stop */
     guint cinema_timer;       /* fits the video into the fullscreen window */
     gulong fullscreen_notify_id;
     gboolean description_expanded;
@@ -125,6 +135,7 @@ typedef struct {
     guint last_rev;           /* app->watch_rev last applied */
     guint last_data_rev;      /* app->data_revision last applied */
     gboolean refresh_attempted;   /* cache was invalidated for this load */
+    guint expired_refreshes;      /* automatic refreshes for 401/403 URL misses */
     gboolean runtime_error_shown; /* one status update per decode failure */
     gboolean awaiting_playback_start; /* keep "Buffering…" until frame 1 */
 
@@ -158,13 +169,7 @@ static gchar *
 format_time(gdouble seconds)
 {
     if (!(seconds > 0)) seconds = 0;
-    gint total = (gint)seconds;
-    gint h = total / 3600;
-    gint m = (total % 3600) / 60;
-    gint s = total % 60;
-    if (h > 0)
-        return g_strdup_printf("%d:%02d:%02d", h, m, s);
-    return g_strdup_printf("%d:%02d", m, s);
+    return ft_format_duration((gint64)seconds);
 }
 
 static WatchViewData *
@@ -195,6 +200,10 @@ watch_data_unref(WatchViewData *d)
     g_clear_pointer(&d->streams, ft_stream_quality_set_free);
     g_clear_pointer(&d->video_id, g_free);
     g_clear_pointer(&d->prefetched_id, g_free);
+    g_clear_pointer(&d->shuffle_playlist_id, g_free);
+    g_clear_pointer(&d->next_item_id, g_free);
+    if (d->shuffle_played)
+        g_hash_table_destroy(d->shuffle_played);
     g_free(d);
 }
 
@@ -281,6 +290,9 @@ watch_history_touch(WatchViewData *d, FtVideo *v)
 
     d->history_saved_us = g_get_monotonic_time();
     d->history_saved_pos = item->position;
+    d->last_pos = item->position;
+    d->last_dur = item->duration;
+    d->progress_valid = TRUE;
     d->app->history_revision++;
 
     ft_history_item_free(item);
@@ -298,13 +310,28 @@ watch_history_save(WatchViewData *d)
 
     FtPlayer *player = d->app->player;
     FtPlayerState state = ft_player_get_state(player);
-    if (state == FT_PLAYER_IDLE || state == FT_PLAYER_LOADING)
-        return;
+    gdouble pos, dur;
 
-    gdouble pos = ft_player_get_position(player);
-    gdouble dur = ft_player_get_duration(player);
+    if (state != FT_PLAYER_IDLE && state != FT_PLAYER_LOADING) {
+        pos = ft_player_get_position(player);
+        dur = ft_player_get_duration(player);
+        if (dur <= 0 && d->progress_valid)
+            dur = d->last_dur;
+        d->last_pos = pos;
+        d->last_dur = dur;
+        d->progress_valid = TRUE;
+    } else if (d->progress_valid) {
+        /* The player may already have been stopped by a Back handler; use the
+         * last position observed while it was alive. */
+        pos = d->last_pos;
+        dur = d->last_dur;
+    } else {
+        return;
+    }
     if (pos < 0)
         pos = 0;
+    if (dur > 0 && pos > dur)
+        pos = dur;
 
     gchar *path = ft_storage_default_path();
     FtStorage storage;
@@ -449,6 +476,7 @@ watch_retry_current(WatchViewData *d)
         return;
 
     d->refresh_attempted = FALSE;
+    d->expired_refreshes = 0;
     d->runtime_error_shown = FALSE;
     d->selected_height = 0;
     watch_refresh_streams(d);
@@ -467,8 +495,12 @@ watch_start_load(WatchViewData *d, FtVideo *v)
     d->load_gen++;
     d->advance_pending = FALSE;
     d->refresh_attempted = FALSE;
+    d->expired_refreshes = 0;
     d->runtime_error_shown = FALSE;
     d->awaiting_playback_start = FALSE;
+    d->progress_valid = FALSE;
+    d->last_pos = 0;
+    d->last_dur = 0;
     watch_hide_retry(d);
 
     if (d->position_timer > 0) {
@@ -509,6 +541,123 @@ on_prefetch_result(json_object *result, const gchar *error, gpointer user_data)
     (void)user_data;
 }
 
+/* Returns the playlist entry that should follow current_id, honoring the
+ * shuffle and repeat flags.  The same helper feeds both prefetching and the
+ * end-of-stream autoplay handler so they always agree on the next item. */
+static void
+watch_shuffle_sync_playlist(WatchViewData *d)
+{
+    FtPlaylist *pl = d->app->selected_playlist;
+    const gchar *pl_id = (pl && pl->id) ? pl->id : "";
+    if (g_strcmp0(d->shuffle_playlist_id, pl_id) != 0) {
+        g_free(d->shuffle_playlist_id);
+        d->shuffle_playlist_id = g_strdup(pl_id);
+        if (d->shuffle_played)
+            g_hash_table_remove_all(d->shuffle_played);
+        g_clear_pointer(&d->next_item_id, g_free);
+    }
+}
+
+static FtVideo *
+watch_find_playlist_video(FtPlaylist *pl, const gchar *id)
+{
+    if (!pl || !id)
+        return NULL;
+    for (GList *l = pl->videos; l; l = l->next) {
+        FtVideo *v = l->data;
+        if (v && g_strcmp0(v->id, id) == 0)
+            return v;
+    }
+    return NULL;
+}
+
+static FtVideo *
+watch_next_playlist_video(WatchViewData *d, const gchar *current_id)
+{
+    if (!d || !d->app || !d->app->selected_playlist ||
+        !d->app->selected_playlist->videos)
+        return NULL;
+
+    FtApp *app = d->app;
+    FtPlaylist *pl = app->selected_playlist;
+    watch_shuffle_sync_playlist(d);
+
+    if (app->playlist_shuffle) {
+        if (d->next_item_id) {
+            FtVideo *cached = watch_find_playlist_video(pl, d->next_item_id);
+            if (cached && g_strcmp0(cached->id, current_id) != 0)
+                return cached;
+            g_clear_pointer(&d->next_item_id, g_free);
+        }
+
+        GList *candidates = NULL;
+        for (GList *l = pl->videos; l; l = l->next) {
+            FtVideo *v = l->data;
+            if (!v || !v->id || g_strcmp0(v->id, current_id) == 0)
+                continue;
+            if (!d->shuffle_played ||
+                !g_hash_table_contains(d->shuffle_played, v->id))
+                candidates = g_list_append(candidates, v);
+        }
+        if (!candidates) {
+            /* Every other item has been played in this cycle: reshuffle. */
+            if (d->shuffle_played)
+                g_hash_table_remove_all(d->shuffle_played);
+            for (GList *l = pl->videos; l; l = l->next) {
+                FtVideo *v = l->data;
+                if (v && v->id && g_strcmp0(v->id, current_id) != 0)
+                    candidates = g_list_append(candidates, v);
+            }
+        }
+        if (!candidates)
+            return NULL;
+        guint idx = (guint)g_random_int_range(
+            0, (gint)g_list_length(candidates));
+        FtVideo *picked = g_list_nth_data(candidates, idx);
+        g_list_free(candidates);
+        if (picked && picked->id) {
+            g_free(d->next_item_id);
+            d->next_item_id = g_strdup(picked->id);
+        }
+        return picked;
+    }
+
+    g_clear_pointer(&d->next_item_id, g_free);
+    FtVideo *next = NULL;
+    gboolean found_current = FALSE;
+    for (GList *l = pl->videos; l; l = l->next) {
+        FtVideo *v = l->data;
+        if (found_current) {
+            next = v;
+            break;
+        }
+        if (v && g_strcmp0(v->id, current_id) == 0)
+            found_current = TRUE;
+    }
+    if (!next && app->playlist_repeat)
+        next = pl->videos->data;
+    return next;
+}
+
+static void
+watch_commit_playlist_advance(WatchViewData *d, const gchar *current_id,
+                              const gchar *next_id)
+{
+    if (!d || !d->app)
+        return;
+    if (d->app->playlist_shuffle) {
+        if (!d->shuffle_played) {
+            d->shuffle_played = g_hash_table_new_full(
+                g_str_hash, g_str_equal, g_free, NULL);
+        }
+        if (current_id)
+            g_hash_table_add(d->shuffle_played, g_strdup(current_id));
+        if (next_id)
+            g_hash_table_add(d->shuffle_played, g_strdup(next_id));
+        g_clear_pointer(&d->next_item_id, g_free);
+    }
+}
+
 /* Resolves the next playlist item during playback so Next opens instantly.
  * Standalone videos have no deterministic next item. */
 static void
@@ -521,25 +670,7 @@ watch_prefetch_next(WatchViewData *d)
         return;
 
     const gchar *current_id = d->app->watch_video->id;
-    FtVideo *next = NULL;
-    gboolean found_current = FALSE;
-
-    for (GList *l = d->app->selected_playlist->videos; l; l = l->next) {
-        FtVideo *v = l->data;
-        if (found_current) {
-            next = v;
-            break;
-        }
-        if (g_strcmp0(v->id, current_id) == 0)
-            found_current = TRUE;
-    }
-
-    /* Wrap around when repeat/autoplay is on, matching playback. */
-    if (!next && d->app->playlist_repeat) {
-        FtVideo *first = d->app->selected_playlist->videos->data;
-        if (first && g_strcmp0(first->id, current_id) != 0)
-            next = first;
-    }
+    FtVideo *next = watch_next_playlist_video(d, current_id);
 
     if (!next || !next->id || g_strcmp0(next->id, current_id) == 0)
         return;
@@ -566,11 +697,24 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
         const gchar *message = error_message
             ? error_message : "Playback failed";
 
-        /* An expired signed URL returns 401/403/410.  Re-resolving is the
-         * only fix; trying another rung of the same stale ladder would fail
-         * the same way. */
-        if (!d->refresh_attempted && watch_error_looks_expired(message)) {
-            watch_refresh_streams(d);
+        /* An expired or IP-mismatched signed URL returns 401/403/410.
+         * Re-resolving is the only fix; trying another rung of the same stale
+         * ladder would fail the same way.  Allow a couple of fresh resolutions
+         * because the network's public IP rotates between connections. */
+        if (watch_error_looks_expired(message)) {
+            if (d->expired_refreshes < 3) {
+                d->expired_refreshes++;
+                watch_refresh_streams(d);
+                watch_req_free(req);
+                return;
+            }
+            d->switching = FALSE;
+            d->resume_pos = -1;
+            d->resume_pause = FALSE;
+            watch_set_status(d, message, TRUE);
+            watch_show_retry(d);
+            update_quality_label(d);
+            update_quality_menu(d);
             watch_req_free(req);
             return;
         }
@@ -624,6 +768,7 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
     d->loaded_height = d->selected_height;
     d->switching = FALSE;
     d->refresh_attempted = FALSE;
+    d->expired_refreshes = 0;
     d->runtime_error_shown = FALSE;
     d->awaiting_playback_start = TRUE;
     watch_hide_retry(d);
@@ -636,7 +781,14 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
         if (duration > 0 && target > duration)
             target = duration;
         ft_player_seek(d->app->player, target);
+        d->last_pos = target;
+        d->last_dur = duration;
+        d->progress_valid = TRUE;
         d->resume_pos = -1;
+    } else {
+        d->last_pos = 0;
+        d->last_dur = ft_player_get_duration(d->app->player);
+        d->progress_valid = TRUE;
     }
     if (d->resume_pause) {
         ft_player_pause(d->app->player);
@@ -735,11 +887,13 @@ watch_update_play_icon(WatchViewData *d)
     if (d->center_play_btn) {
         gtk_button_set_icon_name(
             GTK_BUTTON(d->center_play_btn),
-            state == FT_PLAYER_ENDED ? "view-refresh-symbolic"
-                                     : "media-playback-start-symbolic");
+            (state == FT_PLAYER_ENDED || state == FT_PLAYER_ERROR)
+                ? "view-refresh-symbolic"
+                : "media-playback-start-symbolic");
         gtk_widget_set_visible(d->center_play_btn,
                                state == FT_PLAYER_PAUSED ||
-                               state == FT_PLAYER_ENDED);
+                               state == FT_PLAYER_ENDED ||
+                               state == FT_PLAYER_ERROR);
     }
 }
 
@@ -790,10 +944,24 @@ update_seekbar(gpointer user_data)
     watch_update_play_icon(d);
 
     FtPlayerState state = ft_player_get_state(player);
+    if (!scrubbing && state != FT_PLAYER_IDLE && state != FT_PLAYER_LOADING) {
+        d->last_pos = pos;
+        d->last_dur = dur;
+        d->progress_valid = TRUE;
+    }
     if (state == FT_PLAYER_ERROR && !d->runtime_error_shown) {
         d->runtime_error_shown = TRUE;
         d->awaiting_playback_start = FALSE;
         const gchar *error = ft_player_get_error(player);
+        /* If a signed URL expires or its IP binding stops matching mid-stream,
+         * resolve a fresh ladder and resume at the last known position. */
+        if (watch_error_looks_expired(error) && d->expired_refreshes < 3) {
+            d->expired_refreshes++;
+            d->resume_pos = pos > 0.25 ? pos : -1;
+            d->resume_pause = FALSE;
+            watch_refresh_streams(d);
+            return G_SOURCE_CONTINUE;
+        }
         watch_set_status(d, error ? error : "Playback failed", TRUE);
         watch_show_retry(d);
     }
@@ -815,21 +983,25 @@ update_seekbar(gpointer user_data)
     }
 
     /* Autoplay the next playlist item once, at end of stream. */
-    if (!d->advance_pending && player &&
-        ft_player_get_state(player) == FT_PLAYER_ENDED) {
+    if (state != FT_PLAYER_ENDED &&
+        (state == FT_PLAYER_PLAYING || state == FT_PLAYER_PAUSED))
+        d->advance_pending = FALSE;
+    if (!d->advance_pending && state == FT_PLAYER_ENDED) {
         d->advance_pending = TRUE;
 
         if (d->app->playlist_autoplay && d->app->selected_playlist &&
             d->app->watch_video) {
-            FtVideo *next = NULL;
-            gboolean found_current = FALSE;
-            for (GList *l = d->app->selected_playlist->videos; l; l = l->next) {
-                FtVideo *v = l->data;
-                if (found_current) { next = v; break; }
-                if (g_strcmp0(v->id, d->app->watch_video->id) == 0)
-                    found_current = TRUE;
-            }
-            if (next) {
+            FtVideo *current = d->app->watch_video;
+            FtVideo *next = watch_next_playlist_video(d, current->id);
+            if (next && next->id) {
+                watch_commit_playlist_advance(d, current->id, next->id);
+                if (g_strcmp0(next->id, current->id) == 0) {
+                    /* Single-item playlist with repeat: replay in place. */
+                    ft_player_seek(player, 0);
+                    ft_player_play(player);
+                    d->advance_pending = FALSE;
+                    return G_SOURCE_CONTINUE;
+                }
                 ft_app_set_watch_video(d->app, ft_video_copy(next));
                 watch_apply(d);
                 ft_router_sync_hash(d->app);
@@ -931,6 +1103,31 @@ watch_controls_hide_cb(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+/* Starts the auto-hide countdown without changing visibility.  Used when the
+ * pointer leaves the control bar: leaving must not re-reveal controls that
+ * have just auto-hidden (GTK also emits "leave" when the bar unmaps). */
+static void
+watch_controls_arm_hide_timer(WatchViewData *d)
+{
+    if (!d || d->dead)
+        return;
+
+    if (d->controls_hide_timer > 0) {
+        g_source_remove(d->controls_hide_timer);
+        d->controls_hide_timer = 0;
+    }
+
+    if (d->controls_revealer &&
+        !gtk_revealer_get_reveal_child(GTK_REVEALER(d->controls_revealer)))
+        return;
+
+    if (d->cinema && !d->controls_hovered &&
+        !watch_popover_open(d) && d->app && d->app->player &&
+        ft_player_get_state(d->app->player) != FT_PLAYER_PAUSED)
+        d->controls_hide_timer = g_timeout_add(watch_controls_hide_ms(),
+                                               watch_controls_hide_cb, d);
+}
+
 /* Reveals the controls, restores the cursor and optionally re-arms the timer. */
 static void
 watch_controls_show(WatchViewData *d, gboolean arm_timer)
@@ -948,11 +1145,8 @@ watch_controls_show(WatchViewData *d, gboolean arm_timer)
     if (d->player_overlay)
         gtk_widget_set_cursor(d->player_overlay, NULL);
 
-    if (arm_timer && d->cinema && !d->controls_hovered &&
-        !watch_popover_open(d) && d->app && d->app->player &&
-        ft_player_get_state(d->app->player) != FT_PLAYER_PAUSED)
-        d->controls_hide_timer = g_timeout_add(watch_controls_hide_ms(),
-                                               watch_controls_hide_cb, d);
+    if (arm_timer)
+        watch_controls_arm_hide_timer(d);
 }
 
 static void
@@ -984,7 +1178,7 @@ on_controls_leave(GtkEventControllerMotion *controller, gpointer user_data)
     (void)controller;
     WatchViewData *d = user_data;
     d->controls_hovered = FALSE;
-    watch_controls_show(d, TRUE);
+    watch_controls_arm_hide_timer(d);
 }
 
 static gboolean
@@ -1164,6 +1358,10 @@ watch_toggle_play(WatchViewData *d)
 
     FtPlayer *player = d->app->player;
     FtPlayerState st = ft_player_get_state(player);
+    if (st == FT_PLAYER_ERROR) {
+        watch_retry_current(d);
+        return;
+    }
     if (st == FT_PLAYER_PLAYING) {
         ft_player_pause(player);
         watch_history_save(d);
@@ -1364,6 +1562,9 @@ on_seek_requested(FtSeekbar *bar, gdouble seconds, gpointer user_data)
         return;
 
     ft_player_seek(d->app->player, seconds);
+    d->last_pos = seconds;
+    d->last_dur = ft_player_get_duration(d->app->player);
+    d->progress_valid = TRUE;
     watch_history_save(d);
     watch_set_time_label(d, seconds, ft_player_get_duration(d->app->player));
 }
@@ -1441,6 +1642,7 @@ on_back_clicked(GtkButton *btn, gpointer user_data)
     WatchViewData *d = user_data;
     if (d->cinema)
         watch_set_cinema(d, FALSE);
+    watch_history_save(d);
     if (d->app->player)
         ft_player_stop(d->app->player);
     ft_router_go_back(d->app);
@@ -1960,6 +2162,38 @@ queue_scroll_active_row(WatchViewData *d)
 }
 
 static void
+on_playlist_flag_toggled(GtkToggleButton *btn, gpointer user_data)
+{
+    WatchViewData *d = user_data;
+    if (!d || d->dead || !d->app || d->sidebar_syncing)
+        return;
+
+    gboolean active = gtk_toggle_button_get_active(btn);
+    if ((GtkWidget *)btn == d->autoplay_toggle) {
+        d->app->playlist_autoplay = active;
+    } else if ((GtkWidget *)btn == d->repeat_toggle) {
+        d->app->playlist_repeat = active;
+    } else if ((GtkWidget *)btn == d->shuffle_toggle) {
+        d->app->playlist_shuffle = active;
+        if (d->shuffle_played)
+            g_hash_table_remove_all(d->shuffle_played);
+        g_clear_pointer(&d->next_item_id, g_free);
+    }
+}
+
+static GtkWidget *
+playlist_toggle_new(const gchar *label, const gchar *tooltip,
+                    WatchViewData *d)
+{
+    GtkWidget *btn = gtk_toggle_button_new_with_label(label);
+    gtk_widget_set_tooltip_text(btn, tooltip);
+    gtk_widget_add_css_class(btn, "flat");
+    g_signal_connect(btn, "toggled",
+                     G_CALLBACK(on_playlist_flag_toggled), d);
+    return btn;
+}
+
+static void
 watch_sync_sidebar(WatchViewData *d)
 {
     FtApp *app = d->app;
@@ -1968,6 +2202,17 @@ watch_sync_sidebar(WatchViewData *d)
 
     gtk_widget_set_visible(d->queue_panel, in_playlist);
     gtk_widget_set_visible(d->related_panel, !in_playlist);
+
+    if (d->autoplay_toggle && d->repeat_toggle && d->shuffle_toggle) {
+        d->sidebar_syncing = TRUE;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->autoplay_toggle),
+                                     app->playlist_autoplay);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->repeat_toggle),
+                                     app->playlist_repeat);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->shuffle_toggle),
+                                     app->playlist_shuffle);
+        d->sidebar_syncing = FALSE;
+    }
 
     if (in_playlist) {
         gtk_label_set_text(GTK_LABEL(d->queue_title),
@@ -2054,6 +2299,22 @@ watch_build_sidebar(WatchViewData *d)
     gtk_widget_add_css_class(d->sidebar, "ft-sidebar");
 
     d->queue_panel = sidebar_panel_new("Queue", &d->queue_title, &d->queue_sub);
+
+    GtkWidget *queue_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(queue_controls, 10);
+    gtk_widget_set_margin_end(queue_controls, 10);
+    gtk_widget_set_margin_bottom(queue_controls, 6);
+    d->autoplay_toggle = playlist_toggle_new(
+        "Autoplay", "Play the next playlist video automatically", d);
+    d->repeat_toggle = playlist_toggle_new(
+        "Repeat", "Loop the playlist when it reaches the end", d);
+    d->shuffle_toggle = playlist_toggle_new(
+        "Shuffle", "Play playlist videos in random order", d);
+    gtk_box_append(GTK_BOX(queue_controls), d->autoplay_toggle);
+    gtk_box_append(GTK_BOX(queue_controls), d->repeat_toggle);
+    gtk_box_append(GTK_BOX(queue_controls), d->shuffle_toggle);
+    gtk_box_append(GTK_BOX(d->queue_panel), queue_controls);
+
     d->queue_list = sidebar_list_new();
     ft_card_pool_sync(d->queue_list, d->queue_pool, NULL);
 
@@ -2202,7 +2463,7 @@ update_quality_menu(WatchViewData *d)
         return;
 
     guint available = 0;
-    gboolean any_audio = FALSE;
+    gboolean any_video_only = FALSE;
 
     for (guint i = 0; i < FT_STREAM_QUALITY_COUNT; i++) {
         gint height = quality_menu_heights[i];
@@ -2211,10 +2472,11 @@ update_quality_menu(WatchViewData *d)
         gboolean can_play = q != NULL;
         gboolean active = can_play && height == d->selected_height;
 
-        if (can_play)
+        if (can_play) {
             available++;
-        if (q && (!q->muxed && q->audio_url))
-            any_audio = TRUE;
+            if (!q->muxed && !q->audio_url)
+                any_video_only = TRUE;
+        }
 
         gtk_widget_set_sensitive(d->quality_buttons[i], can_play);
         gtk_widget_set_tooltip_text(
@@ -2231,7 +2493,7 @@ update_quality_menu(WatchViewData *d)
             note = g_strdup("Resolving available qualities…");
         else if (available <= 1)
             note = g_strdup("Only one source format is available for this video.");
-        else if (!any_audio)
+        else if (any_video_only)
             note = g_strdup("Higher qualities are video-only for this video.");
 
         gtk_label_set_text(GTK_LABEL(d->quality_note), note ? note : "");
@@ -2319,6 +2581,7 @@ on_quality_row_clicked(GtkButton *btn, gpointer user_data)
     d->selected_height = height;
     d->switching = d->loaded_height > 0;
     d->refresh_attempted = FALSE;
+    d->expired_refreshes = 0;
     d->runtime_error_shown = FALSE;
 
     watch_quality_load(d, q, TRUE);
@@ -2568,6 +2831,7 @@ watch_apply(WatchViewData *d)
         g_free(d->video_id);
         d->video_id = g_strdup(new_id);
         d->description_expanded = FALSE;
+        g_clear_pointer(&d->next_item_id, g_free);
 
         /* Repairs stale context and auto-attaches a playlist when one of its
          * members is opened from Home, Search or a channel page.  Standalone
@@ -2683,6 +2947,8 @@ ft_view_watch_new(FtApp *app)
     d->app = app;
     d->root = box;
     d->refs = 1;
+    d->shuffle_played = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL);
     d->description_expanded = FALSE;
     d->last_rev = G_MAXUINT;     /* forces the first apply */
     d->last_data_rev = G_MAXUINT;

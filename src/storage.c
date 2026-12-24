@@ -413,17 +413,81 @@ ft_storage_clear_history(FtStorage *storage)
     return ft_storage_save(storage);
 }
 
+static const gchar *
+json_string_or_null(json_object *obj, const gchar *key)
+{
+    json_object *field = NULL;
+    if (!obj || !json_object_is_type(obj, json_type_object))
+        return NULL;
+    if (!json_object_object_get_ex(obj, key, &field) || !field)
+        return NULL;
+    if (!json_object_is_type(field, json_type_string))
+        return NULL;
+    return json_object_get_string(field);
+}
+
+static json_object *
+playlist_video_to_json(const FtVideo *v)
+{
+    json_object *item = json_object_new_object();
+    json_object_object_add(item, "id", json_object_new_string(v->id ? v->id : ""));
+    json_object_object_add(item, "title", json_object_new_string(v->title ? v->title : ""));
+    json_object_object_add(item, "duration", json_object_new_string(v->duration ? v->duration : ""));
+    json_object_object_add(item, "thumbnail", json_object_new_string(v->thumbnail ? v->thumbnail : ""));
+    json_object_object_add(item, "channel_id", json_object_new_string(v->channel_id ? v->channel_id : ""));
+    json_object_object_add(item, "channel_name", json_object_new_string(v->channel_name ? v->channel_name : ""));
+    json_object_object_add(item, "description", json_object_new_string(v->description ? v->description : ""));
+    json_object_object_add(item, "avatar_color", json_object_new_string(v->avatar_color ? v->avatar_color : ""));
+    json_object_object_add(item, "initials", json_object_new_string(v->initials ? v->initials : ""));
+    return item;
+}
+
+static FtVideo *
+playlist_video_from_json(json_object *obj)
+{
+    if (!obj || !json_object_is_type(obj, json_type_object))
+        return NULL;
+    const gchar *id = json_string_or_null(obj, "id");
+    if (!id || !*id)
+        return NULL;
+
+    FtVideo *v = ft_video_new();
+    v->id = g_strdup(id);
+    v->title = g_strdup(json_string_or_null(obj, "title"));
+    v->duration = g_strdup(json_string_or_null(obj, "duration"));
+    v->thumbnail = g_strdup(json_string_or_null(obj, "thumbnail"));
+    v->channel_id = g_strdup(json_string_or_null(obj, "channel_id"));
+    v->channel_name = g_strdup(json_string_or_null(obj, "channel_name"));
+    v->description = g_strdup(json_string_or_null(obj, "description"));
+    v->avatar_color = g_strdup(json_string_or_null(obj, "avatar_color"));
+    v->initials = g_strdup(json_string_or_null(obj, "initials"));
+    return v;
+}
+
 gboolean
 ft_storage_save_playlist(FtStorage *storage, FtPlaylist *pl)
 {
     g_return_val_if_fail(storage && storage->keyfile && pl, FALSE);
+    if (!pl->id || !*pl->id)
+        return FALSE;
+
     json_object *item = json_object_new_object();
-    json_object_object_add(item, "id", json_object_new_string(pl->id ? pl->id : ""));
+    json_object_object_add(item, "id", json_object_new_string(pl->id));
     json_object_object_add(item, "title", json_object_new_string(pl->title ? pl->title : ""));
     json_object_object_add(item, "channel_id", json_object_new_string(pl->channel_id ? pl->channel_id : ""));
     json_object_object_add(item, "channel_name", json_object_new_string(pl->channel_name ? pl->channel_name : ""));
     json_object_object_add(item, "thumbnail", json_object_new_string(pl->thumbnail ? pl->thumbnail : ""));
-    json_object_object_add(item, "video_count", json_object_new_int(pl->video_count));
+    guint count = pl->video_count ? pl->video_count : g_list_length(pl->videos);
+    json_object_object_add(item, "video_count", json_object_new_int((gint)count));
+
+    json_object *videos = json_object_new_array();
+    for (GList *l = pl->videos; l; l = l->next) {
+        FtVideo *v = l->data;
+        if (v)
+            json_object_array_add(videos, playlist_video_to_json(v));
+    }
+    json_object_object_add(item, "videos", videos);
+
     const gchar *json_text = json_object_to_json_string(item);
     g_key_file_set_string(storage->keyfile, FT_GROUP_PLAYLISTS, pl->id, json_text);
     json_object_put(item);
@@ -434,7 +498,11 @@ gboolean
 ft_storage_delete_playlist(FtStorage *storage, const gchar *playlist_id)
 {
     g_return_val_if_fail(storage && storage->keyfile && playlist_id, FALSE);
-    g_key_file_remove_key(storage->keyfile, FT_GROUP_PLAYLISTS, playlist_id, NULL);
+    gboolean removed = g_key_file_remove_key(storage->keyfile,
+                                             FT_GROUP_PLAYLISTS, playlist_id,
+                                             NULL);
+    if (!removed)
+        return FALSE;
     return ft_storage_save(storage);
 }
 
@@ -442,43 +510,61 @@ GList *
 ft_storage_load_playlists(FtStorage *storage)
 {
     g_return_val_if_fail(storage && storage->keyfile, NULL);
+
+    GError *err = NULL;
+    gsize n_keys = 0;
+    gchar **keys = g_key_file_get_keys(storage->keyfile, FT_GROUP_PLAYLISTS,
+                                       &n_keys, &err);
+    if (err) {
+        g_clear_error(&err);
+        return NULL;
+    }
+
     GList *list = NULL;
-    gsize n_groups = 0;
-    gchar **groups = g_key_file_get_groups(storage->keyfile, &n_groups);
-    for (gsize i = 0; i < n_groups; i++) {
-        if (g_strcmp0(groups[i], FT_GROUP_SETTINGS) == 0 ||
-            g_strcmp0(groups[i], FT_GROUP_CHANNELS) == 0 ||
-            g_strcmp0(groups[i], FT_GROUP_CATALOG) == 0 ||
-            g_strcmp0(groups[i], FT_GROUP_HISTORY) == 0 ||
-            g_strcmp0(groups[i], FT_GROUP_ROUTE) == 0) continue;
-        GError *err = NULL;
-        gchar *json_text = g_key_file_get_string(storage->keyfile, groups[i], "data", &err);
-        if (err) { g_clear_error(&err); continue; }
+    for (gsize i = 0; i < n_keys; i++) {
+        gchar *json_text = g_key_file_get_string(storage->keyfile,
+                                                 FT_GROUP_PLAYLISTS, keys[i],
+                                                 NULL);
+        if (!json_text)
+            continue;
         json_object *obj = json_tokener_parse(json_text);
         g_free(json_text);
         if (!obj || !json_object_is_type(obj, json_type_object)) {
             if (obj) json_object_put(obj);
             continue;
         }
+
         FtPlaylist *p = ft_playlist_new();
-        json_object *fid = NULL, *ftitle = NULL, *fchid = NULL, *fchname = NULL;
-        json_object *fthumb = NULL, *fcount = NULL;
-        json_object_object_get_ex(obj, "id", &fid);
-        json_object_object_get_ex(obj, "title", &ftitle);
-        json_object_object_get_ex(obj, "channel_id", &fchid);
-        json_object_object_get_ex(obj, "channel_name", &fchname);
-        json_object_object_get_ex(obj, "thumbnail", &fthumb);
-        json_object_object_get_ex(obj, "video_count", &fcount);
-        if (fid) p->id = g_strdup(json_object_get_string(fid));
-        if (ftitle) p->title = g_strdup(json_object_get_string(ftitle));
-        if (fchid) p->channel_id = g_strdup(json_object_get_string(fchid));
-        if (fchname) p->channel_name = g_strdup(json_object_get_string(fchname));
-        if (fthumb) p->thumbnail = g_strdup(json_object_get_string(fthumb));
-        if (fcount) p->video_count = json_object_get_int(fcount);
+        const gchar *id = json_string_or_null(obj, "id");
+        p->id = g_strdup((id && *id) ? id : keys[i]);
+        p->title = g_strdup(json_string_or_null(obj, "title"));
+        p->channel_id = g_strdup(json_string_or_null(obj, "channel_id"));
+        p->channel_name = g_strdup(json_string_or_null(obj, "channel_name"));
+        p->thumbnail = g_strdup(json_string_or_null(obj, "thumbnail"));
+
+        json_object *fcount = NULL;
+        if (json_object_object_get_ex(obj, "video_count", &fcount) &&
+            fcount && json_object_is_type(fcount, json_type_int))
+            p->video_count = (guint)json_object_get_int(fcount);
+
+        json_object *videos = NULL;
+        if (json_object_object_get_ex(obj, "videos", &videos) && videos &&
+            json_object_is_type(videos, json_type_array)) {
+            size_t n = json_object_array_length(videos);
+            for (size_t j = 0; j < n; j++) {
+                FtVideo *v = playlist_video_from_json(
+                    json_object_array_get_idx(videos, j));
+                if (v)
+                    p->videos = g_list_append(p->videos, v);
+            }
+        }
+        if (p->video_count == 0)
+            p->video_count = g_list_length(p->videos);
+
         list = g_list_append(list, p);
         json_object_put(obj);
     }
-    g_strfreev(groups);
+    g_strfreev(keys);
     return list;
 }
 

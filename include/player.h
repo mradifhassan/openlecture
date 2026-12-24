@@ -188,8 +188,9 @@ typedef struct _FtPlayer {
     GdkTexture *gtk_texture;      /* current frame texture */
 #endif
 
-    /* Results from an older async load are discarded when this changes. */
-    guint load_generation;
+    /* Results from an older async load are discarded when this changes.
+     * Accessed atomically so an in-flight open can bail out promptly. */
+    gint load_generation;
 } FtPlayer;
 
 FtPlayer *ft_player_new(void);

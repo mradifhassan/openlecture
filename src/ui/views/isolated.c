@@ -10,6 +10,7 @@
 #include "router.h"
 #include "api.h"
 #include "player.h"
+#include "storage.h"
 #include "ui/widgets/seekbar.h"
 
 #define SEEKBAR_UPDATE_MS 500
@@ -23,10 +24,15 @@ typedef struct {
     GtkWidget *title_label;
     GtkWidget *desc_label;
     GtkWidget *status_label;
+    GtkWidget *retry_btn;
 
     guint position_timer;
     gint refs;
     gboolean dead;
+
+    gdouble last_pos;           /* snapshot surviving player stop */
+    gdouble last_dur;
+    gboolean progress_valid;
 
     gchar *video_id;            /* owned */
     gchar *meta_requested_id;   /* metadata fetch in flight for this id */
@@ -94,9 +100,90 @@ isolated_set_status(IsolatedViewData *d, const gchar *text, gboolean visible)
 }
 
 static void
+isolated_set_retry_visible(IsolatedViewData *d, gboolean visible)
+{
+    if (d && d->retry_btn)
+        gtk_widget_set_visible(d->retry_btn, visible);
+}
+
+/* Persists the current position for the isolated video.  Uses the snapshot
+ * when the player has already been stopped, so exit paths never lose the last
+ * known position. */
+static void
+isolated_save_progress(IsolatedViewData *d)
+{
+    if (!d || !d->app || !d->app->player || !d->video_id || !*d->video_id)
+        return;
+
+    FtPlayer *player = d->app->player;
+    FtPlayerState state = ft_player_get_state(player);
+    gdouble pos, dur;
+
+    if (state != FT_PLAYER_IDLE && state != FT_PLAYER_LOADING) {
+        pos = ft_player_get_position(player);
+        dur = ft_player_get_duration(player);
+        if (dur <= 0 && d->progress_valid)
+            dur = d->last_dur;
+        d->last_pos = pos;
+        d->last_dur = dur;
+        d->progress_valid = TRUE;
+    } else if (d->progress_valid) {
+        pos = d->last_pos;
+        dur = d->last_dur;
+    } else {
+        return;
+    }
+    if (pos < 0)
+        pos = 0;
+    if (dur > 0 && pos > dur)
+        pos = dur;
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (!ft_storage_open(path, &storage)) {
+        g_free(path);
+        return;
+    }
+
+    FtHistoryItem *item = ft_storage_load_history_item(&storage, d->video_id);
+    if (!item) {
+        item = ft_history_item_new();
+        item->video_id = g_strdup(d->video_id);
+
+        FtVideo *video = ft_app_lookup_video_copy(d->app, d->video_id);
+        if (!video && d->app->isolated_video_data &&
+            g_strcmp0(d->app->isolated_video_data->id, d->video_id) == 0)
+            video = ft_video_copy(d->app->isolated_video_data);
+        if (video) {
+            item->title = g_strdup(video->title);
+            item->thumbnail = g_strdup(video->thumbnail);
+            item->channel_id = g_strdup(video->channel_id);
+            item->channel_name = g_strdup(video->channel_name);
+            ft_video_free(video);
+        }
+        if (!item->thumbnail) {
+            item->thumbnail = g_strdup_printf(
+                "https://i.ytimg.com/vi/%s/maxresdefault.jpg", d->video_id);
+        }
+    }
+
+    item->position = pos;
+    if (dur > 0)
+        item->duration = dur;
+    item->updated_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    ft_storage_save_history(&storage, item);
+    ft_storage_close(&storage);
+    ft_history_item_free(item);
+    g_free(path);
+    d->app->history_revision++;
+}
+
+static void
 isolated_start_load(IsolatedViewData *d, const gchar *video_id)
 {
     d->load_gen++;
+    isolated_set_retry_visible(d, FALSE);
 
     if (d->position_timer > 0) {
         g_source_remove(d->position_timer);
@@ -122,6 +209,16 @@ isolated_start_load(IsolatedViewData *d, const gchar *video_id)
 }
 
 static void
+on_isolated_retry_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    IsolatedViewData *d = user_data;
+    if (d->dead)
+        return;
+    isolated_start_load(d, d->video_id);
+}
+
+static void
 on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
 {
     IsolatedReq *req = user_data;
@@ -135,6 +232,7 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
     if (!ok) {
         isolated_set_status(d, error_message ? error_message : "Playback failed",
                             TRUE);
+        isolated_set_retry_visible(d, TRUE);
         isolated_req_free(req);
         return;
     }
@@ -163,6 +261,7 @@ on_stream_extracted(json_object *result, const gchar *error,
     if (error || !result) {
         isolated_set_status(d, error ? error : "Could not resolve video stream",
                             TRUE);
+        isolated_set_retry_visible(d, TRUE);
         isolated_req_free(req);
         return;
     }
@@ -170,6 +269,7 @@ on_stream_extracted(json_object *result, const gchar *error,
     const gchar *stream_url = ft_api_find_stream_url(result);
     if (!stream_url || !*stream_url) {
         isolated_set_status(d, "No playable stream found", TRUE);
+        isolated_set_retry_visible(d, TRUE);
         isolated_req_free(req);
         return;
     }
@@ -188,8 +288,15 @@ update_seekbar(gpointer user_data)
     if (d->dead || !d->app->player)
         return G_SOURCE_REMOVE;
 
-    gdouble pos = ft_player_get_position(d->app->player);
-    gdouble dur = ft_player_get_duration(d->app->player);
+    FtPlayer *player = d->app->player;
+    FtPlayerState st = ft_player_get_state(player);
+    gdouble pos = ft_player_get_position(player);
+    gdouble dur = ft_player_get_duration(player);
+    if (st != FT_PLAYER_IDLE && st != FT_PLAYER_LOADING) {
+        d->last_pos = pos;
+        d->last_dur = dur;
+        d->progress_valid = TRUE;
+    }
     ft_seekbar_set_position(FT_SEEKBAR(d->seekbar), pos);
     ft_seekbar_set_duration(FT_SEEKBAR(d->seekbar), dur);
     ft_seekbar_set_buffered(FT_SEEKBAR(d->seekbar), dur);
@@ -205,9 +312,14 @@ update_seekbar(gpointer user_data)
     }
 
     if (d->play_btn) {
-        gboolean playing =
-            ft_player_get_state(d->app->player) == FT_PLAYER_PLAYING;
+        gboolean playing = st == FT_PLAYER_PLAYING;
         gtk_button_set_label(GTK_BUTTON(d->play_btn), playing ? "Pause" : "Play");
+    }
+    if (st == FT_PLAYER_ERROR) {
+        const gchar *error = ft_player_get_error(player);
+        if (error && *error)
+            isolated_set_status(d, error, TRUE);
+        isolated_set_retry_visible(d, TRUE);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -222,6 +334,10 @@ on_play_pause_clicked(GtkButton *btn, gpointer user_data)
 
     FtPlayer *player = d->app->player;
     FtPlayerState st = ft_player_get_state(player);
+    if (st == FT_PLAYER_ERROR) {
+        isolated_start_load(d, d->video_id);
+        return;
+    }
     if (st == FT_PLAYER_PLAYING) {
         ft_player_pause(player);
     } else {
@@ -246,6 +362,7 @@ on_isolated_back_clicked(GtkButton *btn, gpointer user_data)
 {
     (void)btn;
     IsolatedViewData *d = user_data;
+    isolated_save_progress(d);
     if (d->app->player)
         ft_player_stop(d->app->player);
     ft_router_go_back(d->app);
@@ -259,18 +376,30 @@ isolated_apply(IsolatedViewData *d)
     gboolean id_changed = g_strcmp0(d->video_id, id) != 0;
 
     if (id_changed) {
+        /* Snapshot/save the old video before switching ids. */
+        isolated_save_progress(d);
+
         g_free(d->video_id);
         d->video_id = g_strdup(id);
         d->last_meta = NULL;
+        d->last_pos = 0;
+        d->last_dur = 0;
+        d->progress_valid = FALSE;
+        g_clear_pointer(&d->meta_requested_id, g_free);
 
         gtk_label_set_text(GTK_LABEL(d->title_label), "Video");
         gtk_label_set_text(GTK_LABEL(d->desc_label), "");
 
         isolated_start_load(d, id);
 
-        if (id && *id && !app->isolated_video_data &&
-            g_strcmp0(d->meta_requested_id, id) != 0) {
-            g_free(d->meta_requested_id);
+        if (id && *id && g_strcmp0(d->meta_requested_id, id) != 0) {
+            /* Drop metadata belonging to the previous video so it can never
+             * linger while the new request is in flight. */
+            if (app->isolated_video_data &&
+                g_strcmp0(app->isolated_video_data->id, id) != 0) {
+                ft_video_free(app->isolated_video_data);
+                app->isolated_video_data = NULL;
+            }
             d->meta_requested_id = g_strdup(id);
             ft_api_fetch_video_meta(app, id);
         }
@@ -296,9 +425,22 @@ isolated_view_destroy(gpointer user_data)
         g_source_remove(d->position_timer);
         d->position_timer = 0;
     }
+    if (d->app && g_app && d->app == g_app)
+        isolated_save_progress(d);
     if (d->app && d->app->player)
         ft_player_stop(d->app->player);
     isolated_data_unref(d);
+}
+
+void
+ft_view_isolated_save_progress(FtApp *app)
+{
+    if (!app || !app->view_pages[FT_VIEW_ISOLATED])
+        return;
+    IsolatedViewData *d = g_object_get_data(
+        G_OBJECT(app->view_pages[FT_VIEW_ISOLATED]), "isolated-data");
+    if (d && !d->dead)
+        isolated_save_progress(d);
 }
 
 GtkWidget *
@@ -346,6 +488,13 @@ ft_view_isolated_new(FtApp *app, const gchar *video_id)
     gtk_widget_set_opacity(d->status_label, 0.75);
     gtk_label_set_wrap(GTK_LABEL(d->status_label), TRUE);
 
+    d->retry_btn = gtk_button_new_with_label("Retry");
+    gtk_widget_set_halign(d->retry_btn, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(d->retry_btn, 4);
+    gtk_widget_set_visible(d->retry_btn, FALSE);
+    g_signal_connect(d->retry_btn, "clicked",
+                     G_CALLBACK(on_isolated_retry_clicked), d);
+
     d->seekbar = ft_seekbar_new();
     g_signal_connect(d->seekbar, "seek-requested",
                      G_CALLBACK(on_seek_requested), d);
@@ -376,6 +525,7 @@ ft_view_isolated_new(FtApp *app, const gchar *video_id)
     gtk_box_append(GTK_BOX(box), header);
     gtk_box_append(GTK_BOX(box), d->picture);
     gtk_box_append(GTK_BOX(box), d->status_label);
+    gtk_box_append(GTK_BOX(box), d->retry_btn);
     gtk_box_append(GTK_BOX(box), d->seekbar);
     gtk_box_append(GTK_BOX(box), transport);
     gtk_box_append(GTK_BOX(box), d->title_label);

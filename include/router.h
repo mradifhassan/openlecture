@@ -44,6 +44,10 @@ void ft_router_sync_hash(FtApp *app);
 
 void ft_router_go_back(FtApp *app);
 
+/* Navigation history snapshots used by the Back buttons. */
+void ft_router_push_history(FtApp *app);
+void ft_router_clear_history(FtApp *app);
+
 gchar *ft_router_slugify(const gchar *str);
 FtChannel *ft_router_resolve_channel(FtApp *app, const gchar *key);
 

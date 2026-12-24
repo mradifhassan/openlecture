@@ -17,6 +17,8 @@
 #include "player.h"
 #include "api.h"
 #include "storage.h"
+#include "router.h"
+#include "stream_formats.h"
 #include "ui/widgets/seekbar.h"
 #include "ui/widgets/video_card.h"
 #include "ui/widgets/avatar.h"
@@ -346,6 +348,300 @@ smoke_history_storage_roundtrip(Smoke *s)
     }
 }
 
+/* M-1/L-4: playlist videos, subscriptions, catalog cache and route restore
+ * must survive a close/reopen of the INI store. */
+static void
+smoke_playlist_and_cache_storage_roundtrip(Smoke *s)
+{
+    gchar *dir = g_dir_make_tmp("openlecture-smoke-store-XXXXXX", NULL);
+    gchar *path = dir ? g_build_filename(dir, "openlecture.ini", NULL) : NULL;
+    FtStorage storage;
+    gboolean opened = path && ft_storage_open(path, &storage);
+    check(s, "persistence storage opens in a temporary config", opened);
+
+    if (opened) {
+        FtPlaylist *pl = ft_playlist_new();
+        pl->id = g_strdup("PL-smoke-1");
+        pl->title = g_strdup("Saved Playlist");
+        pl->channel_id = g_strdup("UC-smoke");
+        pl->channel_name = g_strdup("Smoke Channel");
+        pl->thumbnail = g_strdup("https://example.invalid/thumb.jpg");
+        FtVideo *v1 = ft_video_new();
+        v1->id = g_strdup("vid-smoke-1");
+        v1->title = g_strdup("First Saved");
+        v1->duration = g_strdup("1:02");
+        v1->thumbnail = g_strdup("https://example.invalid/1.jpg");
+        v1->channel_id = g_strdup("UC-smoke");
+        v1->channel_name = g_strdup("Smoke Channel");
+        v1->description = g_strdup("Description one");
+        FtVideo *v2 = ft_video_new();
+        v2->id = g_strdup("vid-smoke-2");
+        v2->title = g_strdup("Second Saved");
+        v2->duration = g_strdup("2:03");
+        v2->thumbnail = g_strdup("https://example.invalid/2.jpg");
+        v2->channel_id = g_strdup("UC-smoke");
+        v2->channel_name = g_strdup("Smoke Channel");
+        pl->videos = g_list_append(pl->videos, v1);
+        pl->videos = g_list_append(pl->videos, v2);
+        pl->video_count = 2;
+
+        check(s, "playlist save succeeds", ft_storage_save_playlist(&storage, pl));
+
+        GList *chans = NULL;
+        FtChannel *ch = g_new0(FtChannel, 1);
+        ch->id = g_strdup("UC-smoke");
+        chans = g_list_append(chans, ch);
+        check(s, "subscribed channel save succeeds",
+              ft_storage_save_channels(&storage, chans));
+        g_list_free_full(chans, (GDestroyNotify)ft_channel_free);
+
+        GHashTable *cache = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free,
+                                                  (GDestroyNotify)ft_catalog_free);
+        FtCatalog *cat = ft_catalog_new("UC-cache");
+        FtVideo *cv = ft_video_new();
+        cv->id = g_strdup("vid-cache");
+        cv->title = g_strdup("Cached Video");
+        cv->duration = g_strdup("3:04");
+        cv->thumbnail = g_strdup("https://example.invalid/cache.jpg");
+        cv->channel_id = g_strdup("UC-cache");
+        cv->channel_name = g_strdup("Cache Channel");
+        cat->videos = g_list_append(cat->videos, cv);
+        g_hash_table_insert(cache, g_strdup("UC-cache"), cat);
+        check(s, "catalog cache save succeeds",
+              ft_storage_save_catalog_cache(&storage, cache));
+        g_hash_table_destroy(cache);
+
+        check(s, "last route save succeeds",
+              ft_storage_save_last_route(&storage, "#/library"));
+
+        ft_storage_close(&storage);
+        check(s, "persistence storage reopens", ft_storage_open(path, &storage));
+
+        GList *loaded = ft_storage_load_playlists(&storage);
+        check(s, "saved playlist reloads", g_list_length(loaded) == 1);
+        if (loaded) {
+            FtPlaylist *lp = loaded->data;
+            FtVideo *lv0 = lp->videos ? lp->videos->data : NULL;
+            FtVideo *lv1 = lp->videos ? lp->videos->next
+                                        ? lp->videos->next->data : NULL
+                                      : NULL;
+            check(s, "playlist metadata and videos round-trip",
+                  g_strcmp0(lp->id, "PL-smoke-1") == 0 &&
+                  g_strcmp0(lp->title, "Saved Playlist") == 0 &&
+                  g_strcmp0(lp->channel_id, "UC-smoke") == 0 &&
+                  lp->video_count == 2 &&
+                  g_list_length(lp->videos) == 2 &&
+                  lv0 && lv1 &&
+                  g_strcmp0(lv0->id, "vid-smoke-1") == 0 &&
+                  g_strcmp0(lv0->title, "First Saved") == 0 &&
+                  g_strcmp0(lv0->duration, "1:02") == 0 &&
+                  g_strcmp0(lv0->description, "Description one") == 0 &&
+                  g_strcmp0(lv1->id, "vid-smoke-2") == 0);
+        }
+        g_list_free_full(loaded, (GDestroyNotify)ft_playlist_free);
+
+        GList *loaded_chans = NULL;
+        ft_storage_load_channels(&storage, &loaded_chans);
+        check(s, "subscribed channel id persists",
+              g_list_length(loaded_chans) == 1 &&
+              g_strcmp0(loaded_chans->data, "UC-smoke") == 0);
+        g_list_free_full(loaded_chans, g_free);
+
+        GHashTable *loaded_cache = NULL;
+        ft_storage_load_catalog_cache(&storage, &loaded_cache);
+        FtCatalog *lcat = loaded_cache
+            ? g_hash_table_lookup(loaded_cache, "UC-cache") : NULL;
+        FtVideo *lcv = lcat && lcat->videos ? lcat->videos->data : NULL;
+        check(s, "catalog cache videos deep-load",
+              lcat && lcv &&
+              g_strcmp0(lcv->id, "vid-cache") == 0 &&
+              g_strcmp0(lcv->title, "Cached Video") == 0 &&
+              g_strcmp0(lcv->duration, "3:04") == 0);
+        if (loaded_cache)
+            g_hash_table_destroy(loaded_cache);
+
+        gchar *route = NULL;
+        check(s, "last route reloads",
+              ft_storage_load_last_route(&storage, &route) &&
+              g_strcmp0(route, "#/library") == 0);
+        g_free(route);
+
+        check(s, "playlist delete succeeds",
+              ft_storage_delete_playlist(&storage, "PL-smoke-1"));
+        loaded = ft_storage_load_playlists(&storage);
+        check(s, "deleted playlist no longer loads", loaded == NULL);
+        g_list_free_full(loaded, (GDestroyNotify)ft_playlist_free);
+
+        ft_storage_close(&storage);
+        ft_playlist_free(pl);
+    }
+
+    if (path) {
+        g_remove(path);
+        g_free(path);
+    }
+    if (dir) {
+        g_rmdir(dir);
+        g_free(dir);
+    }
+}
+
+/* The subscribed-channel filter borrows matching entries from the built-in
+ * list; it must not free those channels while returning them to callers. */
+static void
+smoke_subscription_filter_regression(Smoke *s)
+{
+    GList *filter = g_list_append(NULL,
+                                  g_strdup("UCBA6OI6vEDK13jfoiuX694A"));
+    ft_catalog_set_subscribed_channel_ids(filter);
+    g_list_free_full(filter, g_free);
+
+    GList *chans = ft_catalog_get_subscribed_channels();
+    check(s, "subscription filter returns only the matching channel",
+          chans && chans->next == NULL);
+    if (chans) {
+        FtChannel *ch = chans->data;
+        check(s, "filtered channel data stays valid after list cleanup",
+              ch && g_strcmp0(ch->id, "UCBA6OI6vEDK13jfoiuX694A") == 0 &&
+              ch->name && *ch->name && ch->url && *ch->url);
+    }
+    g_list_free_full(chans, (GDestroyNotify)ft_channel_free);
+    ft_catalog_set_subscribed_channel_ids(NULL);
+}
+
+/* M-2/M-3/M-4/L-1: route grammar, UTF-8 slugs and escaped search hashes. */
+static void
+smoke_router_regression(Smoke *s)
+{
+    FtRoute *r = ft_router_parse_route("#/");
+    check(s, "router: #/ parses as home",
+          r && r->type == FT_ROUTE_HOME);
+    ft_router_free_route(r);
+
+    r = ft_router_parse_route("#/library");
+    check(s, "router: #/library parses as library",
+          r && r->type == FT_ROUTE_LIBRARY);
+    ft_router_free_route(r);
+
+    r = ft_router_parse_route("#/search/linear%20algebra");
+    check(s, "router: search route decodes query",
+          r && r->type == FT_ROUTE_SEARCH &&
+          g_strcmp0(r->search_query, "linear algebra") == 0);
+    ft_router_free_route(r);
+
+    r = ft_router_parse_route("#/channel/khan-academy/playlist/PL1/video/3");
+    check(s, "router: nested playlist video route parses",
+          r && r->type == FT_ROUTE_PLAYLIST_VIDEO &&
+          g_strcmp0(r->channel_key, "khan-academy") == 0 &&
+          g_strcmp0(r->playlist_id, "PL1") == 0 &&
+          r->playlist_index == 3);
+    ft_router_free_route(r);
+
+    r = ft_router_parse_route("#/v/abc123");
+    check(s, "router: isolated route parses",
+          r && r->type == FT_ROUTE_ISOLATED &&
+          g_strcmp0(r->video_id, "abc123") == 0);
+    ft_router_free_route(r);
+
+    gchar *slug = ft_router_slugify("খান একাডেমি");
+    gchar *stable = ft_router_slugify(slug);
+    check(s, "router: UTF-8 slugify is valid and stable",
+          slug && *slug && g_strcmp0(slug, "channel") != 0 &&
+          g_utf8_validate(slug, -1, NULL) &&
+          g_strcmp0(slug, stable) == 0);
+    g_free(slug);
+    g_free(stable);
+
+    FtApp temp = { 0 };
+    temp.active_view = FT_VIEW_SEARCH;
+    temp.search_query = g_strdup("a b&c");
+    gchar *hash = ft_router_build_route_hash(&temp);
+    check(s, "router: search hash escapes query",
+          hash && strstr(hash, "a%20b%26c") != NULL);
+    r = ft_router_parse_route(hash);
+    check(s, "router: escaped search hash round-trips",
+          r && r->type == FT_ROUTE_SEARCH &&
+          g_strcmp0(r->search_query, "a b&c") == 0);
+    ft_router_free_route(r);
+    g_free(hash);
+    g_free(temp.search_query);
+
+    gchar *duration = ft_format_duration(65);
+    gchar *long_duration = ft_format_duration(3661);
+    check(s, "duration formatter uses M:SS and H:MM:SS",
+          g_strcmp0(duration, "1:05") == 0 &&
+          g_strcmp0(long_duration, "1:01:01") == 0);
+    g_free(duration);
+    g_free(long_duration);
+}
+
+static json_object *
+smoke_format(const gchar *url, const gchar *vcodec, const gchar *acodec,
+             gint height, const gchar *ext, gint abr, const gchar *language)
+{
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "url", json_object_new_string(url));
+    if (vcodec)
+        json_object_object_add(o, "vcodec", json_object_new_string(vcodec));
+    if (acodec)
+        json_object_object_add(o, "acodec", json_object_new_string(acodec));
+    if (height > 0)
+        json_object_object_add(o, "height", json_object_new_int(height));
+    if (ext)
+        json_object_object_add(o, "ext", json_object_new_string(ext));
+    if (abr >= 0)
+        json_object_object_add(o, "abr", json_object_new_int(abr));
+    if (language)
+        json_object_object_add(o, "language", json_object_new_string(language));
+    return o;
+}
+
+/* M-6/M-7/L-5: URL filtering, single-counted audio score and muxed flag. */
+static void
+smoke_stream_format_regression(Smoke *s)
+{
+    json_object *root = json_object_new_object();
+    json_object *formats = json_object_new_array();
+    json_object_array_add(formats, smoke_format(
+        "chrome-extension://abc/stream", "avc1", "mp4a", 720, "mp4", 128, NULL));
+    json_object_object_add(root, "formats", formats);
+    check(s, "stream: non-HTTP fallback URL is rejected",
+          ft_api_find_stream_url(root) == NULL);
+    FtStreamQualitySet *set = ft_api_parse_stream_qualities(root);
+    check(s, "stream: non-HTTP-only formats yield no ladder", set == NULL);
+    ft_stream_quality_set_free(set);
+    json_object_put(root);
+
+    root = json_object_new_object();
+    json_object *adaptive = json_object_new_array();
+    json_object_array_add(adaptive, smoke_format(
+        "https://cdn.example/v720", "avc1", "none", 720, "mp4", -1, NULL));
+    json_object_array_add(adaptive, smoke_format(
+        "https://a.example/bn", "none", "mp4a.40.2", 0, "m4a", 50, "bn"));
+    json_object_array_add(adaptive, smoke_format(
+        "https://a.example/hi", "none", "mp4a.40.2", 0, "m4a", 1100, NULL));
+    json_object_object_add(root, "adaptiveFormats", adaptive);
+    set = ft_api_parse_stream_qualities(root);
+    check(s, "stream: preferred-language audio beats higher bitrate",
+          set && g_strcmp0(set->audio_url, "https://a.example/bn") == 0);
+    ft_stream_quality_set_free(set);
+    json_object_put(root);
+
+    root = json_object_new_object();
+    formats = json_object_new_array();
+    json_object_array_add(formats, smoke_format(
+        "https://cdn.example/720", "avc1", "mp4a", 720, "mp4", 128, NULL));
+    json_object_object_add(root, "formats", formats);
+    set = ft_api_parse_stream_qualities(root);
+    const FtStreamQuality *q720 =
+        set ? ft_stream_quality_set_find(set, 720) : NULL;
+    check(s, "stream: all-muxed ladder marks quality muxed",
+          q720 && q720->muxed && set->audio_url == NULL);
+    ft_stream_quality_set_free(set);
+    json_object_put(root);
+}
+
 static const gchar *
 visible_page(FtApp *app)
 {
@@ -613,6 +909,20 @@ home_layout_cb(gpointer user_data)
 }
 
 static gboolean
+player_hover_enter_cb(gpointer user_data)
+{
+    Smoke *s = user_data;
+    GtkWidget *controls = find_by_css(s->watch_page, "ft-controls-bar");
+    GtkEventControllerMotion *controls_motion =
+        find_motion_controller(controls);
+    if (controls_motion)
+        g_signal_emit_by_name(controls_motion, "enter", 40.0, 40.0);
+    /* Keep real pointer movement from disturbing the hover check. */
+    ft_view_watch_debug_set_motion_enabled(FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
 step_cb(gpointer user_data)
 {
     Smoke *s = user_data;
@@ -661,6 +971,10 @@ step_cb(gpointer user_data)
               !g_str_has_suffix(app_id, ".desktop"));
 
         smoke_history_storage_roundtrip(s);
+        smoke_playlist_and_cache_storage_roundtrip(s);
+        smoke_subscription_filter_regression(s);
+        smoke_router_regression(s);
+        smoke_stream_format_regression(s);
         check(s, "home is the visible page",
               g_strcmp0(visible_page(app), "home") == 0);
 
@@ -1308,6 +1622,34 @@ step_cb(gpointer user_data)
         check(s, "playlist queue rendered in the sidebar",
               s->queue_rows_before >= 2);
 
+        /* M-8: playlist playback controls live in the queue panel. */
+        GtkWidget *autoplay_btn = find_button_label(s->watch_page, "Autoplay");
+        GtkWidget *repeat_btn = find_button_label(s->watch_page, "Repeat");
+        GtkWidget *shuffle_btn = find_button_label(s->watch_page, "Shuffle");
+        check(s, "playlist queue exposes autoplay/repeat/shuffle controls",
+              autoplay_btn != NULL && repeat_btn != NULL &&
+              shuffle_btn != NULL &&
+              GTK_IS_TOGGLE_BUTTON(autoplay_btn) &&
+              GTK_IS_TOGGLE_BUTTON(repeat_btn) &&
+              GTK_IS_TOGGLE_BUTTON(shuffle_btn));
+        if (repeat_btn && shuffle_btn &&
+            GTK_IS_TOGGLE_BUTTON(repeat_btn) &&
+            GTK_IS_TOGGLE_BUTTON(shuffle_btn)) {
+            gboolean old_repeat = app->playlist_repeat;
+            gboolean old_shuffle = app->playlist_shuffle;
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(repeat_btn),
+                                         !old_repeat);
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(shuffle_btn),
+                                         !old_shuffle);
+            check(s, "repeat/shuffle toggles update playlist flags",
+                  app->playlist_repeat == !old_repeat &&
+                  app->playlist_shuffle == !old_shuffle);
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(repeat_btn),
+                                         old_repeat);
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(shuffle_btn),
+                                         old_shuffle);
+        }
+
         /* The sidebar must be a non-expanding 360 px column with compact
          * rows. */
         GtkWidget *watch_sidebar = find_by_css(s->watch_page, "ft-sidebar");
@@ -1828,17 +2170,18 @@ step_cb(gpointer user_data)
                   gtk_widget_is_ancestor(seekbar, controls));
         }
 
-        /* Hovering the floating bar must keep it up past the timeout. */
+        /* Hovering the floating bar must keep it up past the timeout.
+         * Let the just-revealed bar settle first so a queued pointer-leave
+         * from the hidden state cannot cancel the synthetic hover, then keep
+         * it hovered longer than the 120 ms smoke auto-hide timeout. */
         GtkWidget *controls = find_by_css(s->watch_page, "ft-controls-bar");
         GtkEventControllerMotion *controls_motion =
             find_motion_controller(controls);
         check(s, "floating control bar has a motion controller",
               controls_motion != NULL);
-        if (controls_motion)
-            g_signal_emit_by_name(controls_motion, "enter", 40.0, 40.0);
-        /* Keep real pointer movement from disturbing the hover check. */
-        ft_view_watch_debug_set_motion_enabled(FALSE);
-        break;
+        g_timeout_add(60, player_hover_enter_cb, s);
+        g_timeout_add(350, step_cb, s);
+        return G_SOURCE_REMOVE;
     }
 
     case 9: {
@@ -1853,7 +2196,10 @@ step_cb(gpointer user_data)
                                GTK_REVEALER(revealer)));
         if (controls_motion)
             g_signal_emit_by_name(controls_motion, "leave");
-        break;
+        /* Allow extra time for the auto-hide timer under slow sanitizer
+         * builds; the normal cadence is 220 ms. */
+        g_timeout_add(450, step_cb, s);
+        return G_SOURCE_REMOVE;
     }
 
     case 10: {
@@ -1985,6 +2331,9 @@ typedef struct {
     gint64 started_us;
     gint64 last_poll_us;
     gint64 max_poll_gap_us;
+    GdkFrameClock *frame_clock;
+    gulong frame_paint_id;
+    gboolean frame_ready;
     gdouble progress_start;
     gdouble pause_pos;
     gdouble seek_target;
@@ -2035,6 +2384,22 @@ player_cache_hit_cb(json_object *result, const gchar *error, gpointer user_data)
     g_free(label);
 }
 
+/* The first frame of the newly built watch page includes one-time layout,
+ * CSS, text shaping and (on software renderers) pipeline compilation.  Those
+ * startup costs are not stream-resolution latency, so start measuring
+ * main-loop stalls once the window has actually presented that frame. */
+static void
+player_first_frame_painted(GdkFrameClock *clock, gpointer user_data)
+{
+    (void)clock;
+    PlayerTest *s = user_data;
+    if (s->frame_ready)
+        return;
+    s->frame_ready = TRUE;
+    s->last_poll_us = g_get_monotonic_time();
+    s->max_poll_gap_us = 0;
+}
+
 static void
 player_test_finish(PlayerTest *s)
 {
@@ -2046,6 +2411,9 @@ player_test_finish(PlayerTest *s)
 
     if (s->app && s->app->player)
         ft_player_stop(s->app->player);
+    if (s->frame_clock && s->frame_paint_id > 0)
+        g_signal_handler_disconnect(s->frame_clock, s->frame_paint_id);
+    g_clear_object(&s->frame_clock);
     if (s->app && s->app->app)
         g_application_quit(G_APPLICATION(s->app->app));
     g_free(s->video_id);
@@ -2060,6 +2428,16 @@ ft_smoke_player_start(FtApp *app, const gchar *video_id)
     s->video_id = g_strdup(video_id);
     s->started_us = g_get_monotonic_time();
     s->last_poll_us = s->started_us;
+    if (app->window) {
+        GdkFrameClock *clock =
+            gtk_widget_get_frame_clock(GTK_WIDGET(app->window));
+        if (clock) {
+            s->frame_clock = g_object_ref(clock);
+            s->frame_paint_id = g_signal_connect(
+                clock, "after-paint",
+                G_CALLBACK(player_first_frame_painted), s);
+        }
+    }
 
     FtVideo *v = ft_video_new();
     v->id = g_strdup(video_id);
@@ -2086,11 +2464,18 @@ player_test_ready(gpointer user_data)
     FtPlayer *p = s->app->player;
 
     gint64 now = g_get_monotonic_time();
+    if (!s->frame_ready &&
+        now - s->started_us < 60 * G_USEC_PER_SEC)
+        return G_SOURCE_CONTINUE;
+    if (!s->frame_ready) {
+        s->frame_ready = TRUE;
+        s->last_poll_us = now;
+        s->max_poll_gap_us = 0;
+    }
     gint64 gap = now - s->last_poll_us;
     s->last_poll_us = now;
     if (gap > s->max_poll_gap_us)
         s->max_poll_gap_us = gap;
-
     if (!p) {
         player_check(s, "player object exists", FALSE);
         player_test_finish(s);
@@ -2105,8 +2490,7 @@ player_test_ready(gpointer user_data)
     }
 
     if (st != FT_PLAYER_PLAYING) {
-        gint64 elapsed = (g_get_monotonic_time() - s->started_us) /
-                         G_USEC_PER_SEC;
+        gint64 elapsed = (now - s->started_us) / G_USEC_PER_SEC;
         if (elapsed > 60) {
             player_check(s, "stream resolved and player opened", FALSE);
             player_test_finish(s);

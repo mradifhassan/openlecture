@@ -350,7 +350,7 @@ on_clear_history_finished(GObject *source, GAsyncResult *result,
 
     if (choice == 1) {
         LibraryViewData *d = g_object_get_data(G_OBJECT(view), "library-data");
-        if (d) {
+        if (d && g_app && d->app == g_app) {
             gchar *path = ft_storage_default_path();
             FtStorage storage;
             if (ft_storage_open(path, &storage)) {

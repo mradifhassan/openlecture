@@ -21,8 +21,17 @@ typedef void (*FtApiCallback)(json_object *result, const gchar *error_message,
  * curl_global_init() themselves. */
 void ft_api_ensure_curl_init(void);
 
-const gchar *ft_api_get_next_instance(void);   /* prefers last-working instance */
+/* Returns an owned copy of the preferred instance; caller frees. */
+gchar *ft_api_get_next_instance(void);
 void ft_api_remember_instance(const gchar *instance);
+
+/* Process-wide async lifetime helpers used by other modules that spawn
+ * background work.  ft_api_shutdown() cancels and drains all registered
+ * workers before returning. */
+void ft_api_worker_begin(void);
+void ft_api_worker_end(void);
+gboolean ft_api_is_shutting_down(void);
+GCancellable *ft_api_shutdown_cancellable(void);
 
 /* Runs on a GTask worker thread; the callback fires on the main thread. */
 void ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_data,
@@ -33,12 +42,17 @@ void ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_dat
 void ft_api_race_instances(const gchar *path, FtApiCallback callback,
                            gpointer user_data, GCancellable *cancellable);
 
+typedef void (*FtChannelFetchCallback)(gboolean ok, const gchar *error_message,
+                                       gpointer user_data);
 void ft_api_fetch_channel_videos(FtApp *app, const gchar *channel_id);
+void ft_api_fetch_channel_videos_cb(FtApp *app, const gchar *channel_id,
+                                    FtChannelFetchCallback callback,
+                                    gpointer user_data);
 void ft_api_fetch_video_meta(FtApp *app, const gchar *video_id);
 void ft_api_check_embeddable(FtApp *app, const gchar *video_id);
 
-/* Hybrid resolver: yt-dlp first (most resistant to YouTube player changes),
- * then the public Invidious instances if yt-dlp is missing or blocked. */
+/* Hybrid resolver: a fast direct InnerTube player request first, then yt-dlp,
+ * then the public Invidious instances if both are missing or blocked. */
 void ft_api_extract_stream_url(FtApp *app, const gchar *video_id,
                                FtApiCallback callback, gpointer user_data);
 
@@ -48,9 +62,9 @@ void ft_api_extract_stream_url_ytdlp_only(FtApp *app, const gchar *video_id,
 
 /* Resolver responses are cached in memory for four hours, keyed by video id.
  * The cached JSON holds the whole quality ladder, so switching quality or
- * revisiting a video does not spawn yt-dlp again, and concurrent requests for
- * the same video share one in-flight process.  These helpers are for the smoke
- * harness; UI code uses ft_api_extract_stream_url(). */
+ * revisiting a video does not resolve it again, and concurrent requests for
+ * the same video share one in-flight resolution.  These helpers are for the
+ * smoke harness; UI code uses ft_api_extract_stream_url(). */
 gboolean ft_api_stream_cache_has(const gchar *video_id);
 guint ft_api_stream_cache_size(void);
 void ft_api_stream_cache_clear(void);

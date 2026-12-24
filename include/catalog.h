@@ -57,6 +57,11 @@ typedef struct {
 GList *ft_catalog_get_subscribed_channels(void);
 GHashTable *ft_catalog_get_builtin_catalog(void);
 
+/* Optional persisted subscription filter: when a non-empty list of channel
+ * ids is set, only matching built-in channels are returned (with a fallback
+ * to the full seed list if none match).  Pass NULL/empty to clear. */
+void ft_catalog_set_subscribed_channel_ids(GList *channel_ids);
+
 FtRelatedEngine *ft_related_engine_new(FtCatalog *catalog);
 void ft_related_engine_free(FtRelatedEngine *engine);
 /* Returns up to max_nodes borrowed FtVideo*.  Free the list, not the videos. */
@@ -77,5 +82,8 @@ void ft_catalog_free(FtCatalog *c);
 
 /* Subject classification from a video description. */
 const gchar *ft_classify_subject(const gchar *description);
+
+/* Formats seconds as "M:SS" or "H:MM:SS".  Caller frees. */
+gchar *ft_format_duration(gint64 seconds);
 
 #endif /* OPENLECTURE_CATALOG_H */

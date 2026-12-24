@@ -3,6 +3,8 @@
 #include "app.h"
 #include "platform.h"
 #include "smoke.h"
+#include "ui/views/watch.h"
+#include "ui/views/isolated.h"
 
 FtApp *g_app = NULL;
 
@@ -82,6 +84,11 @@ on_shutdown(GApplication *app, gpointer user_data)
 {
     (void)app; (void)user_data;
     if (g_app) {
+        /* Cancel and drain background work while the app and widgets are
+         * still alive, then flush the final watch position before teardown. */
+        ft_api_shutdown();
+        ft_view_watch_save_progress(g_app);
+        ft_view_isolated_save_progress(g_app);
         if (g_app->window) {
             /* The weak pointer writes into this FtApp when the window is
              * finalized.  GtkApplication can keep the window alive past
@@ -97,6 +104,16 @@ on_shutdown(GApplication *app, gpointer user_data)
     }
 }
 
+static gboolean
+smoke_env_requested(void)
+{
+    return g_getenv("OPENLECTURE_SMOKE") ||
+           g_getenv("OPENLECTURE_CARD_STRESS") ||
+           g_getenv("OPENLECTURE_EARLY_PLAY_TEST") ||
+           g_getenv("OPENLECTURE_CARD_TEST") ||
+           g_getenv("OPENLECTURE_PLAYER_TEST");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -104,6 +121,16 @@ main(int argc, char **argv)
 
     g_set_prgname("openlecture");
     g_set_application_name("Open Lecture");
+
+    /* Smoke harnesses must not read or clobber the user's saved route,
+     * history or playlists; give them a throwaway config directory. */
+    if (smoke_env_requested()) {
+        gchar *tmp = g_dir_make_tmp("openlecture-smoke-config-XXXXXX", NULL);
+        if (tmp) {
+            g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+            g_free(tmp);
+        }
+    }
     /* Must run before GTK starts so bundled Windows/macOS data directories
      * and gdk-pixbuf loaders are visible. */
     ft_platform_prepare_runtime();

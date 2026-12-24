@@ -13,6 +13,7 @@ extern const FtChannelSeed ft_channel_seed_one_hour_classroom;
 extern const FtChannelSeed ft_channel_seed_logical_beliefs;
 extern const FtChannelSeed ft_channel_seed_organic_chemistry_tutor;
 extern const FtChannelSeed ft_channel_seed_mit_ocw;
+extern const FtChannelSeed ft_channel_seed_aloronxyz;
 
 /* Add a channel by declaring its seed above and adding it to this array. */
 const FtChannelSeed *const ft_catalog_channel_seeds[] = {
@@ -23,6 +24,7 @@ const FtChannelSeed *const ft_catalog_channel_seeds[] = {
     &ft_channel_seed_logical_beliefs,
     &ft_channel_seed_organic_chemistry_tutor,
     &ft_channel_seed_mit_ocw,
+    &ft_channel_seed_aloronxyz,
     NULL,
 };
 
@@ -90,14 +92,54 @@ playlist_from_seed(const FtChannelSeed *channel, const FtPlaylistSeed *seed)
     return p;
 }
 
+static GHashTable *g_subscribed_channel_filter = NULL;
+
+void
+ft_catalog_set_subscribed_channel_ids(GList *channel_ids)
+{
+    if (g_subscribed_channel_filter) {
+        g_hash_table_destroy(g_subscribed_channel_filter);
+        g_subscribed_channel_filter = NULL;
+    }
+    if (!channel_ids)
+        return;
+
+    GHashTable *filter = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    for (GList *l = channel_ids; l; l = l->next) {
+        const gchar *id = l->data;
+        if (id && *id)
+            g_hash_table_add(filter, g_strdup(id));
+    }
+    if (g_hash_table_size(filter) == 0)
+        g_hash_table_destroy(filter);
+    else
+        g_subscribed_channel_filter = filter;
+}
+
 GList *
 ft_catalog_get_subscribed_channels(void)
 {
     GList *list = NULL;
+    GList *filtered = NULL;
 
-    for (const FtChannelSeed *const *it = ft_catalog_channel_seeds; *it; it++)
-        list = g_list_append(list, channel_from_seed(*it));
+    for (const FtChannelSeed *const *it = ft_catalog_channel_seeds; *it; it++) {
+        FtChannel *ch = channel_from_seed(*it);
+        list = g_list_append(list, ch);
+        if (g_subscribed_channel_filter &&
+            g_hash_table_contains(g_subscribed_channel_filter, ch->id))
+            filtered = g_list_append(filtered, ch);
+    }
 
+    /* A saved filter that matches nothing (e.g. stale ids) falls back to the
+     * built-in list so the app never loses all channels. */
+    if (filtered) {
+        /* filtered borrows the matching entries from list; release only the
+         * list nodes of the original so the returned channels stay alive. */
+        g_list_free(list);
+        return filtered;
+    }
+    g_list_free(filtered);
     return list;
 }
 

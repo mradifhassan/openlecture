@@ -1,11 +1,13 @@
 /*
  * Async HTTP via libcurl and JSON parsing via json-c.  Stream resolution tries
- * yt-dlp first, then public Invidious instances; callbacks run on the main loop.
+ * a direct InnerTube player request first, then yt-dlp, then public Invidious
+ * instances; callbacks run on the main loop.
  */
 
 #include <string.h>
 
 #include <glib/gstdio.h>
+#include <gio/gio.h>
 
 #include "api.h"
 #include "app.h"
@@ -17,17 +19,65 @@
 static gchar *g_last_working_instance = NULL;
 static GMutex g_instance_mutex;
 
-const gchar *
+/* Process-wide async lifetime state.  Workers register before a task is
+ * queued and unregister after their result is posted, so shutdown can cancel
+ * and drain every in-flight job before the UI and FtApp are freed. */
+static GMutex g_lifecycle_mutex;
+static GCond g_lifecycle_cond;
+static gint g_active_workers = 0;
+static gboolean g_shutting_down = FALSE;
+static GCancellable *g_shutdown_cancellable = NULL;
+
+void
+ft_api_worker_begin(void)
+{
+    g_mutex_lock(&g_lifecycle_mutex);
+    g_active_workers++;
+    g_mutex_unlock(&g_lifecycle_mutex);
+}
+
+void
+ft_api_worker_end(void)
+{
+    g_mutex_lock(&g_lifecycle_mutex);
+    if (g_active_workers > 0)
+        g_active_workers--;
+    if (g_active_workers == 0)
+        g_cond_broadcast(&g_lifecycle_cond);
+    g_mutex_unlock(&g_lifecycle_mutex);
+}
+
+gboolean
+ft_api_is_shutting_down(void)
+{
+    g_mutex_lock(&g_lifecycle_mutex);
+    gboolean down = g_shutting_down;
+    g_mutex_unlock(&g_lifecycle_mutex);
+    return down;
+}
+
+GCancellable *
+ft_api_shutdown_cancellable(void)
+{
+    g_mutex_lock(&g_lifecycle_mutex);
+    if (!g_shutdown_cancellable)
+        g_shutdown_cancellable = g_cancellable_new();
+    GCancellable *cancellable = g_shutdown_cancellable;
+    g_mutex_unlock(&g_lifecycle_mutex);
+    return cancellable;
+}
+
+/* Returns an owned copy so another thread remembering a different instance
+ * cannot free the string while the caller is building a URL. */
+gchar *
 ft_api_get_next_instance(void)
 {
     g_mutex_lock(&g_instance_mutex);
-    if (g_last_working_instance) {
-        const gchar *inst = g_last_working_instance;
-        g_mutex_unlock(&g_instance_mutex);
-        return inst;
-    }
+    gchar *inst = g_strdup(g_last_working_instance
+                               ? g_last_working_instance
+                               : INVIDIOUS_INSTANCES[0]);
     g_mutex_unlock(&g_instance_mutex);
-    return INVIDIOUS_INSTANCES[0];
+    return inst;
 }
 
 void
@@ -38,6 +88,103 @@ ft_api_remember_instance(const gchar *instance)
     g_clear_pointer(&g_last_working_instance, g_free);
     g_last_working_instance = g_strdup(instance);
     g_mutex_unlock(&g_instance_mutex);
+}
+
+/* Main-thread idle dispatches are tracked so ft_api_shutdown() can remove and
+ * run their cleanup paths instead of leaving callbacks pointing at freed app
+ * state. */
+typedef struct {
+    guint source_id;
+    void (*invoke)(gpointer);
+    gpointer data;
+} ApiPendingDispatch;
+
+static GMutex g_dispatch_mutex;
+static GList *g_pending_dispatches = NULL;
+
+static gboolean
+api_pending_trampoline(gpointer user_data)
+{
+    ApiPendingDispatch *pending = user_data;
+    g_mutex_lock(&g_dispatch_mutex);
+    g_pending_dispatches = g_list_remove(g_pending_dispatches, pending);
+    g_mutex_unlock(&g_dispatch_mutex);
+    pending->invoke(pending->data);
+    g_free(pending);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+api_post_to_main(void (*invoke)(gpointer), gpointer data)
+{
+    ApiPendingDispatch *pending = g_new0(ApiPendingDispatch, 1);
+    pending->invoke = invoke;
+    pending->data = data;
+    pending->source_id = g_idle_add(api_pending_trampoline, pending);
+    g_mutex_lock(&g_dispatch_mutex);
+    g_pending_dispatches = g_list_prepend(g_pending_dispatches, pending);
+    g_mutex_unlock(&g_dispatch_mutex);
+}
+
+static void
+api_drain_dispatches(void)
+{
+    for (;;) {
+        g_mutex_lock(&g_dispatch_mutex);
+        GList *link = g_pending_dispatches;
+        ApiPendingDispatch *pending = link ? link->data : NULL;
+        if (link)
+            g_pending_dispatches = g_list_delete_link(g_pending_dispatches,
+                                                      link);
+        g_mutex_unlock(&g_dispatch_mutex);
+        if (!pending)
+            break;
+        if (pending->source_id > 0)
+            g_source_remove(pending->source_id);
+        pending->invoke(pending->data);
+        g_free(pending);
+    }
+}
+
+typedef struct {
+    FtApiCallback cb;
+    json_object *result;
+    gchar *error;
+    gpointer user_data;
+} ApiCallbackData;
+
+static void
+api_callback_data_invoke(gpointer user_data)
+{
+    ApiCallbackData *cd = user_data;
+    if (ft_api_is_shutting_down()) {
+        if (cd->result) {
+            json_object_put(cd->result);
+            cd->result = NULL;
+        }
+        if (!cd->error)
+            cd->error = g_strdup("cancelled");
+    }
+    if (cd->cb)
+        cd->cb(cd->result, cd->error, cd->user_data);
+    if (cd->result)
+        json_object_put(cd->result);
+    g_clear_pointer(&cd->error, g_free);
+    g_free(cd);
+}
+
+/* Post a resolver result to the main thread through the tracked dispatch
+ * queue.  Takes ownership of result and error. */
+static void
+api_post_result(FtApiCallback cb, json_object *result, gchar *error,
+                gpointer user_data)
+{
+    ApiCallbackData *cd = g_new0(ApiCallbackData, 1);
+    cd->cb = cb;
+    cd->result = result;
+    cd->error = error;
+    cd->user_data = user_data;
+    api_post_to_main(api_callback_data_invoke, cd);
 }
 
 static size_t
@@ -58,7 +205,22 @@ typedef struct FtApiRequest {
     gchar *error_message;
 } FtApiRequest;
 
-static gboolean ft_api_invoke_callback(gpointer user_data);
+static gboolean
+ft_api_request_cancelled(const FtApiRequest *req)
+{
+    if (req->cancellable && g_cancellable_is_cancelled(req->cancellable))
+        return TRUE;
+    return g_cancellable_is_cancelled(ft_api_shutdown_cancellable());
+}
+
+static int
+ft_api_curl_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                     curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    FtApiRequest *req = clientp;
+    return req && ft_api_request_cancelled(req) ? 1 : 0;
+}
 
 static void
 ft_api_request_free(FtApiRequest *req)
@@ -95,15 +257,23 @@ ft_api_worker(GTask *task, gpointer source_object, gpointer task_data,
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, ft_api_curl_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, req);
 
-    if (req->cancellable && g_cancellable_is_cancelled(req->cancellable)) {
+    if (ft_api_request_cancelled(req)) {
         req->error_message = g_strdup("cancelled");
         goto cleanup;
     }
 
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK) {
-        req->error_message = g_strdup_printf("curl error: %s", curl_easy_strerror(res));
+        if (ft_api_request_cancelled(req) ||
+            res == CURLE_ABORTED_BY_CALLBACK)
+            req->error_message = g_strdup("cancelled");
+        else
+            req->error_message = g_strdup_printf("curl error: %s",
+                                                 curl_easy_strerror(res));
         goto cleanup;
     }
 
@@ -135,39 +305,11 @@ cleanup:
 done:
     /* Marshal to the main thread.  req is freed by the GTask after this
      * returns, so its fields are transferred, never shared. */
-    typedef struct {
-        FtApiCallback cb;
-        json_object *result;
-        gchar *error;
-        gpointer user_data;
-    } CbData;
-    CbData *cd = g_new0(CbData, 1);
-    cd->cb = req->callback;
-    cd->result = req->result;            /* transfer */
+    api_post_result(req->callback, req->result, req->error_message,
+                    req->user_data);
     req->result = NULL;
-    cd->error = req->error_message;      /* transfer */
     req->error_message = NULL;
-    cd->user_data = req->user_data;
-
-    g_idle_add((GSourceFunc)ft_api_invoke_callback, cd);
-}
-
-static gboolean
-ft_api_invoke_callback(gpointer user_data)
-{
-    typedef struct {
-        FtApiCallback cb;
-        json_object *result;
-        gchar *error;
-        gpointer user_data;
-    } CbData;
-    CbData *cd = user_data;
-
-    if (cd->cb) cd->cb(cd->result, cd->error, cd->user_data);
-    if (cd->result) json_object_put(cd->result);
-    g_clear_pointer(&cd->error, g_free);
-    g_free(cd);
-    return G_SOURCE_REMOVE;
+    ft_api_worker_end();
 }
 
 static gsize g_curl_once = 0;
@@ -186,6 +328,10 @@ ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_data,
                 GCancellable *cancellable)
 {
     g_return_if_fail(url != NULL && callback != NULL);
+    if (ft_api_is_shutting_down()) {
+        callback(NULL, "cancelled", user_data);
+        return;
+    }
     ft_api_ensure_curl_init();
 
     FtApiRequest *req = g_new0(FtApiRequest, 1);
@@ -194,6 +340,7 @@ ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_data,
     req->user_data = user_data;
     req->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
 
+    ft_api_worker_begin();
     GTask *task = g_task_new(NULL, NULL, NULL, NULL);
     g_task_set_task_data(task, req, (GDestroyNotify)ft_api_request_free);
     g_task_run_in_thread(task, ft_api_worker);
@@ -201,15 +348,16 @@ ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_data,
 }
 
 typedef struct {
-    FtApp *app;
     gchar *path;
+    gchar **instances;      /* owned instance URLs in preference order */
+    guint count;
+    guint next_index;
     FtApiCallback callback;
     gpointer user_data;
-    GCancellable *cancellable;
-    gint remaining;
-    gboolean done;
+    GCancellable *cancellable;   /* borrowed via ref; caller cancellation */
+    GCancellable *current_canc;  /* owned ref for the in-flight attempt */
     gchar *last_error;
-    GMutex mutex;
+    gboolean done;
 } FtRaceContext;
 
 static void
@@ -217,52 +365,115 @@ ft_race_context_free(FtRaceContext *rc)
 {
     if (!rc) return;
     g_free(rc->path);
+    if (rc->instances) {
+        for (guint i = 0; i < rc->count; i++)
+            g_free(rc->instances[i]);
+        g_free(rc->instances);
+    }
     g_free(rc->last_error);
     if (rc->cancellable) g_object_unref(rc->cancellable);
-    g_mutex_clear(&rc->mutex);
+    if (rc->current_canc) g_object_unref(rc->current_canc);
     g_free(rc);
 }
+
+static gboolean
+race_is_cancelled(const FtRaceContext *rc)
+{
+    if (ft_api_is_shutting_down())
+        return TRUE;
+    return rc->cancellable && g_cancellable_is_cancelled(rc->cancellable);
+}
+
+static void
+race_fail(FtRaceContext *rc, const gchar *forced_error)
+{
+    FtApiCallback cb = rc->callback;
+    gpointer ud = rc->user_data;
+    gchar *message;
+    if (forced_error) {
+        message = g_strdup(forced_error);
+    } else if (rc->last_error) {
+        message = g_strdup_printf("all Invidious instances failed (%s)",
+                                  rc->last_error);
+    } else {
+        message = g_strdup("all Invidious instances failed");
+    }
+    rc->done = TRUE;
+    ft_race_context_free(rc);
+    if (cb)
+        cb(NULL, message, ud);
+    g_free(message);
+}
+
+static void race_start_next(FtRaceContext *rc);
 
 static void
 ft_race_instance_cb(json_object *result, const gchar *error, gpointer user_data)
 {
     FtRaceContext *rc = user_data;
-    gboolean deliver_ok = FALSE;
-    gboolean deliver_fail = FALSE;
-    gboolean free_now = FALSE;
+    if (rc->done)
+        return;
 
-    g_mutex_lock(&rc->mutex);
-    rc->remaining--;
+    const gchar *tried = rc->next_index > 0
+        ? rc->instances[rc->next_index - 1] : NULL;
+    g_clear_object(&rc->current_canc);
 
-    if (!rc->done) {
-        if (result && !error) {
-            rc->done = TRUE;
-            deliver_ok = TRUE;
-        } else if (rc->remaining <= 0) {
-            rc->done = TRUE;
-            deliver_fail = TRUE;
-        }
+    if (result && !error) {
+        if (tried)
+            ft_api_remember_instance(tried);
+        rc->done = TRUE;
+        FtApiCallback cb = rc->callback;
+        gpointer ud = rc->user_data;
+        ft_race_context_free(rc);
+        if (cb)
+            cb(result, NULL, ud);
+        return;
     }
+
     if (error && *error) {
         g_free(rc->last_error);
         rc->last_error = g_strdup(error);
     }
-    free_now = rc->remaining <= 0;
-    g_mutex_unlock(&rc->mutex);
 
-    if (deliver_ok && rc->callback)
-        rc->callback(result, NULL, rc->user_data);
-    else if (deliver_fail && rc->callback) {
-        gchar *message = rc->last_error
-            ? g_strdup_printf("all Invidious instances failed (%s)",
-                              rc->last_error)
-            : g_strdup("all Invidious instances failed");
-        rc->callback(NULL, message, rc->user_data);
-        g_free(message);
+    if (race_is_cancelled(rc)) {
+        race_fail(rc, "cancelled");
+        return;
     }
 
-    if (free_now)
-        ft_race_context_free(rc);
+    if (rc->next_index >= rc->count) {
+        race_fail(rc, NULL);
+        return;
+    }
+
+    race_start_next(rc);
+}
+
+static void
+race_start_next(FtRaceContext *rc)
+{
+    if (rc->done)
+        return;
+
+    if (race_is_cancelled(rc)) {
+        race_fail(rc, "cancelled");
+        return;
+    }
+    if (rc->next_index >= rc->count) {
+        race_fail(rc, NULL);
+        return;
+    }
+
+    const gchar *instance = rc->instances[rc->next_index++];
+    gchar *url = g_strdup_printf("%s%s", instance, rc->path);
+    GCancellable *child = rc->cancellable
+        ? g_object_ref(rc->cancellable)
+        : g_cancellable_new();
+    rc->current_canc = child;
+
+    /* ft_api_get_json() may invoke the callback synchronously during
+     * shutdown; it then owns/frees rc, so do not touch rc afterwards. */
+    ft_api_get_json(url, ft_race_instance_cb, rc, child);
+    g_free(url);
 }
 
 void
@@ -271,36 +482,28 @@ ft_api_race_instances(const gchar *path, FtApiCallback callback,
 {
     g_return_if_fail(path != NULL && callback != NULL);
 
-    const gchar *first = ft_api_get_next_instance();
-
-    GList *order = NULL;
-    order = g_list_append(order, g_strdup(first));
-    for (guint i = 0; i < INVIDIOUS_INSTANCE_COUNT; i++) {
-        if (g_strcmp0(INVIDIOUS_INSTANCES[i], first) != 0)
-            order = g_list_append(order, g_strdup(INVIDIOUS_INSTANCES[i]));
+    if (ft_api_is_shutting_down()) {
+        callback(NULL, "cancelled", user_data);
+        return;
     }
 
+    gchar *first = ft_api_get_next_instance();
     FtRaceContext *rc = g_new0(FtRaceContext, 1);
     rc->path = g_strdup(path);
     rc->callback = callback;
     rc->user_data = user_data;
     rc->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
-    rc->remaining = g_list_length(order);
-    g_mutex_init(&rc->mutex);
-
-    for (GList *l = order; l; l = l->next) {
-        gchar *instance = l->data;
-        gchar *url = g_strdup_printf("%s%s", instance, path);
-
-        GCancellable *child_canc = g_cancellable_new();
-
-        ft_api_get_json(url, ft_race_instance_cb, rc, child_canc);
-        g_object_unref(child_canc);
-
-        g_free(url);
+    rc->count = INVIDIOUS_INSTANCE_COUNT + 1;
+    rc->instances = g_new0(gchar *, rc->count);
+    rc->instances[0] = first;
+    guint n = 1;
+    for (guint i = 0; i < INVIDIOUS_INSTANCE_COUNT; i++) {
+        if (g_strcmp0(INVIDIOUS_INSTANCES[i], first) != 0)
+            rc->instances[n++] = g_strdup(INVIDIOUS_INSTANCES[i]);
     }
+    rc->count = n;
 
-    g_list_free_full(order, g_free);
+    race_start_next(rc);
 }
 
 /* The response is stored under the channel that was requested, not whatever
@@ -308,7 +511,53 @@ ft_api_race_instances(const gchar *path, FtApiCallback callback,
 typedef struct {
     FtApp *app;
     gchar *channel_id;
+    FtChannelFetchCallback callback;
+    gpointer user_data;
 } ChannelFetchCtx;
+
+static gchar *
+json_dup_string_field(json_object *obj, const gchar *key)
+{
+    json_object *val = NULL;
+    if (!obj || !json_object_is_type(obj, json_type_object))
+        return NULL;
+    if (!json_object_object_get_ex(obj, key, &val) || !val)
+        return NULL;
+    if (!json_object_is_type(val, json_type_string))
+        return NULL;
+    const gchar *s = json_object_get_string(val);
+    return s ? g_strdup(s) : NULL;
+}
+
+static gboolean
+json_int64_field(json_object *obj, const gchar *key, gint64 *out)
+{
+    json_object *val = NULL;
+    if (!obj || !json_object_is_type(obj, json_type_object))
+        return FALSE;
+    if (!json_object_object_get_ex(obj, key, &val) || !val)
+        return FALSE;
+    if (json_object_is_type(val, json_type_int)) {
+        *out = json_object_get_int64(val);
+        return TRUE;
+    }
+    if (json_object_is_type(val, json_type_double)) {
+        *out = (gint64)json_object_get_double(val);
+        return TRUE;
+    }
+    if (json_object_is_type(val, json_type_string)) {
+        const gchar *s = json_object_get_string(val);
+        if (!s || !*s)
+            return FALSE;
+        gchar *end = NULL;
+        gint64 v = g_ascii_strtoll(s, &end, 10);
+        if (end && *end == '\0') {
+            *out = v;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
 
 static void
 on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
@@ -316,14 +565,18 @@ on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
     ChannelFetchCtx *ctx = user_data;
     FtApp *app = ctx->app;
     const gchar *channel_id = ctx->channel_id;
+    gboolean ok = FALSE;
+    const gchar *fail_message = error ? error : "unknown";
 
-    if (error || !result) {
-        g_warning("fetch channel videos failed: %s", error ? error : "unknown");
+    if (error || !result || ft_api_is_shutting_down()) {
+        g_warning("fetch channel videos failed: %s", fail_message);
         goto out;
     }
 
-    if (!json_object_is_type(result, json_type_array))
+    if (!json_object_is_type(result, json_type_array)) {
+        fail_message = "invalid channel response";
         goto out;
+    }
 
     FtCatalog *cat = ft_catalog_new(channel_id);
 
@@ -332,24 +585,32 @@ on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
         json_object *item = json_object_array_get_idx(result, i);
         if (!json_object_is_type(item, json_type_object)) continue;
 
+        gchar *vid_str = json_dup_string_field(item, "videoId");
+        if (!vid_str || !*vid_str) {
+            g_free(vid_str);
+            continue;
+        }
+
         FtVideo *v = ft_video_new();
-        json_object *vid = NULL, *title = NULL, *len = NULL, *author = NULL;
-
-        json_object_object_get_ex(item, "videoId", &vid);
-        json_object_object_get_ex(item, "title", &title);
-        json_object_object_get_ex(item, "lengthSeconds", &len);
-        json_object_object_get_ex(item, "author", &author);
-
-        if (vid) v->id = g_strdup(json_object_get_string(vid));
-        if (title) v->title = g_strdup(json_object_get_string(title));
-        if (len) v->duration = g_strdup_printf("%ld", json_object_get_int64(len));
-        if (author) v->channel_name = g_strdup(json_object_get_string(author));
-        if (!v->channel_name) v->channel_name = g_strdup("YouTube Channel");
+        v->id = vid_str;
+        v->title = json_dup_string_field(item, "title");
+        if (!v->title || !*v->title) {
+            g_free(v->title);
+            v->title = g_strdup("Untitled Video");
+        }
+        gint64 length = 0;
+        if (json_int64_field(item, "lengthSeconds", &length) && length > 0)
+            v->duration = ft_format_duration(length);
+        else
+            v->duration = g_strdup("--:--");
+        v->channel_name = json_dup_string_field(item, "author");
+        if (!v->channel_name || !*v->channel_name) {
+            g_free(v->channel_name);
+            v->channel_name = g_strdup("YouTube Channel");
+        }
         v->channel_id = g_strdup(channel_id);
-
-        gchar *thumb_url = g_strdup_printf("%s%s%s", YT_THUMBNAIL_BASE,
-                                           v->id ? v->id : "", YT_THUMBNAIL_SUFFIX);
-        v->thumbnail = thumb_url;
+        v->thumbnail = g_strdup_printf("%s%s%s", YT_THUMBNAIL_BASE,
+                                       v->id, YT_THUMBNAIL_SUFFIX);
 
         cat->videos = g_list_append(cat->videos, v);
     }
@@ -379,6 +640,10 @@ on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
         ft_catalog_free(cat);
     }
 
+    ok = TRUE;
+    if (ctx->callback)
+        ctx->callback(TRUE, NULL, ctx->user_data);
+
     ft_app_bump_revision(app);
 
     if (app->active_view == FT_VIEW_CHANNEL &&
@@ -386,12 +651,16 @@ on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
         ft_app_refresh(app);
 
 out:
+    if (!ok && ctx->callback)
+        ctx->callback(FALSE, fail_message, ctx->user_data);
     g_free(ctx->channel_id);
     g_free(ctx);
 }
 
 void
-ft_api_fetch_channel_videos(FtApp *app, const gchar *channel_id)
+ft_api_fetch_channel_videos_cb(FtApp *app, const gchar *channel_id,
+                               FtChannelFetchCallback callback,
+                               gpointer user_data)
 {
     g_return_if_fail(app && channel_id);
     gchar *path = g_strdup_printf("/api/v1/channels/%s/videos", channel_id);
@@ -399,9 +668,17 @@ ft_api_fetch_channel_videos(FtApp *app, const gchar *channel_id)
     ChannelFetchCtx *ctx = g_new0(ChannelFetchCtx, 1);
     ctx->app = app;
     ctx->channel_id = g_strdup(channel_id);
+    ctx->callback = callback;
+    ctx->user_data = user_data;
     ft_api_race_instances(path, on_channel_videos, ctx, NULL);
 
     g_free(path);
+}
+
+void
+ft_api_fetch_channel_videos(FtApp *app, const gchar *channel_id)
+{
+    ft_api_fetch_channel_videos_cb(app, channel_id, NULL, NULL);
 }
 
 /* Keyed by video id so a late response cannot be applied to another video. */
@@ -417,7 +694,7 @@ on_video_meta(json_object *result, const gchar *error, gpointer user_data)
     FtApp *app = ctx->app;
     const gchar *video_id = ctx->video_id;
 
-    if (error || !result) {
+    if (error || !result || ft_api_is_shutting_down()) {
         g_warning("fetch video meta failed: %s", error ? error : "unknown");
         goto out;
     }
@@ -433,14 +710,19 @@ on_video_meta(json_object *result, const gchar *error, gpointer user_data)
     FtVideo *v = ft_video_new();
     v->id = g_strdup(video_id);
 
-    json_object *title = NULL, *len = NULL, *desc = NULL;
-    json_object_object_get_ex(result, "title", &title);
-    json_object_object_get_ex(result, "lengthSeconds", &len);
-    json_object_object_get_ex(result, "description", &desc);
-
-    v->title = title ? g_strdup(json_object_get_string(title)) : g_strdup("Untitled Video");
-    v->duration = len ? g_strdup_printf("%ld", json_object_get_int64(len)) : g_strdup("--:--");
-    v->description = desc ? g_strdup(json_object_get_string(desc)) : g_strdup("No description available.");
+    gchar *title = json_dup_string_field(result, "title");
+    v->title = (title && *title) ? title : g_strdup("Untitled Video");
+    if (v->title != title)
+        g_free(title);
+    gint64 length = 0;
+    if (json_int64_field(result, "lengthSeconds", &length) && length > 0)
+        v->duration = ft_format_duration(length);
+    else
+        v->duration = g_strdup("--:--");
+    gchar *desc = json_dup_string_field(result, "description");
+    v->description = (desc && *desc) ? desc : g_strdup("No description available.");
+    if (v->description != desc)
+        g_free(desc);
 
     app->isolated_video_data = v;
 
@@ -483,6 +765,422 @@ ft_api_check_embeddable(FtApp *app, const gchar *video_id)
     g_free(url);
 }
 
+/* ---- Fast direct InnerTube player resolution -------------------------
+ * yt-dlp is robust but takes 6-12 seconds per video because it boots Python
+ * and often runs a JS challenge solver.  A single InnerTube player request is
+ * enough for normal YouTube videos and completes in well under a second once
+ * a visitor id is known.  yt-dlp remains the fallback whenever this direct
+ * path is missing fields or YouTube rejects the request. */
+
+#define INNERTUBE_TIMEOUT_MS 5000
+#define INNERTUBE_CLIENT_NAME "101"
+#define INNERTUBE_CLIENT_VERSION "1.02"
+#define INNERTUBE_USER_AGENT \
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) " \
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+#define INNERTUBE_HTML_USER_AGENT \
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " \
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+
+static GMutex g_visitor_data_mutex;
+static gchar *g_visitor_data = NULL;
+
+static gchar *
+inner_tube_visitor_data_dup(void)
+{
+    g_mutex_lock(&g_visitor_data_mutex);
+    gchar *copy = g_strdup(g_visitor_data);
+    g_mutex_unlock(&g_visitor_data_mutex);
+    return copy;
+}
+
+static void
+inner_tube_visitor_data_remember(const gchar *visitor_data)
+{
+    g_mutex_lock(&g_visitor_data_mutex);
+    g_free(g_visitor_data);
+    g_visitor_data = g_strdup(visitor_data);
+    g_mutex_unlock(&g_visitor_data_mutex);
+}
+
+static void
+inner_tube_visitor_data_forget(void)
+{
+    g_mutex_lock(&g_visitor_data_mutex);
+    g_clear_pointer(&g_visitor_data, g_free);
+    g_mutex_unlock(&g_visitor_data_mutex);
+}
+
+static int
+inner_tube_curl_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                         curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    GCancellable *cancellable = clientp;
+    if (ft_api_is_shutting_down())
+        return 1;
+    return cancellable && g_cancellable_is_cancelled(cancellable) ? 1 : 0;
+}
+
+/* Runs one GET/POST and returns the raw body.  The caller owns the array. */
+static GByteArray *
+inner_tube_perform(CURL *curl, const gchar *url, const gchar *user_agent,
+                   const gchar *post_body, struct curl_slist *headers,
+                   GCancellable *cancellable, gchar **error_out)
+{
+    if (ft_api_is_shutting_down() ||
+        (cancellable && g_cancellable_is_cancelled(cancellable))) {
+        *error_out = g_strdup("cancelled");
+        return NULL;
+    }
+
+    GByteArray *ba = g_byte_array_new();
+    curl_easy_reset(curl);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, ba);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, INNERTUBE_TIMEOUT_MS);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, API_CONNECT_TIMEOUT_MS);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                     inner_tube_curl_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancellable);
+    if (headers)
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    if (post_body) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post_body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                         (long)strlen(post_body));
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        if (ft_api_is_shutting_down() ||
+            (cancellable && g_cancellable_is_cancelled(cancellable)) ||
+            res == CURLE_ABORTED_BY_CALLBACK)
+            *error_out = g_strdup("cancelled");
+        else
+            *error_out = g_strdup_printf("curl error: %s",
+                                         curl_easy_strerror(res));
+        g_byte_array_free(ba, TRUE);
+        return NULL;
+    }
+
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    if (http_code < 200 || http_code >= 300) {
+        *error_out = g_strdup_printf("HTTP %ld", http_code);
+        g_byte_array_free(ba, TRUE);
+        return NULL;
+    }
+    return ba;
+}
+
+static gchar *
+inner_tube_parse_visitor_data(const guint8 *data, gsize len)
+{
+    const gchar *marker = "\"visitorData\":\"";
+    const gchar *p = g_strstr_len((const gchar *)data, (gssize)len, marker);
+    if (!p) {
+        marker = "\"VISITOR_DATA\":\"";
+        p = g_strstr_len((const gchar *)data, (gssize)len, marker);
+    }
+    if (!p)
+        return NULL;
+
+    p += strlen(marker);
+    const guint8 *end = memchr(p, '"', (const guint8 *)data + len -
+                                      (const guint8 *)p);
+    if (!end || end == (const guint8 *)p)
+        return NULL;
+    gsize vlen = (gsize)(end - (const guint8 *)p);
+    if (vlen > 2048)
+        return NULL;
+    for (gsize i = 0; i < vlen; i++) {
+        guint8 c = p[i];
+        if (c < 0x21 || c >= 0x7f || c == '\\')
+            return NULL;
+    }
+    return g_strndup(p, vlen);
+}
+
+static gchar *
+inner_tube_fetch_visitor_data(CURL *curl, const gchar *video_id,
+                              GCancellable *cancellable, gchar **error_out)
+{
+    gchar *url = g_strdup_printf(
+        "https://www.youtube.com/watch?v=%s&bpctr=9999999999&has_verified=1",
+        video_id);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(
+        headers,
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    headers = curl_slist_append(headers, "Accept-Language: en-us,en;q=0.5");
+
+    GByteArray *body = inner_tube_perform(
+        curl, url, INNERTUBE_HTML_USER_AGENT, NULL, headers, cancellable,
+        error_out);
+    curl_slist_free_all(headers);
+    g_free(url);
+    if (!body)
+        return NULL;
+
+    gchar *visitor = inner_tube_parse_visitor_data(body->data, body->len);
+    g_byte_array_free(body, TRUE);
+    if (!visitor)
+        *error_out = g_strdup("watch page had no visitor data");
+    return visitor;
+}
+
+static gchar *
+inner_tube_player_body(const gchar *video_id)
+{
+    json_object *root = json_object_new_object();
+    json_object *context = json_object_new_object();
+    json_object *client = json_object_new_object();
+    json_object_object_add(client, "clientName",
+                           json_object_new_string("VISIONOS"));
+    json_object_object_add(client, "clientVersion",
+                           json_object_new_string("1.02"));
+    json_object_object_add(client, "deviceMake",
+                           json_object_new_string("Apple"));
+    json_object_object_add(client, "deviceModel",
+                           json_object_new_string("RealityDevice17,1"));
+    json_object_object_add(client, "userAgent",
+                           json_object_new_string(INNERTUBE_USER_AGENT));
+    json_object_object_add(client, "osName",
+                           json_object_new_string("visionOS"));
+    json_object_object_add(client, "osVersion",
+                           json_object_new_string("26.5.23O471"));
+    json_object_object_add(client, "hl", json_object_new_string("en"));
+    json_object_object_add(client, "timeZone",
+                           json_object_new_string("UTC"));
+    json_object_object_add(client, "utcOffsetMinutes",
+                           json_object_new_int(0));
+    json_object_object_add(context, "client", client);
+    json_object_object_add(root, "context", context);
+
+    json_object_object_add(root, "videoId", json_object_new_string(video_id));
+    json_object *playback = json_object_new_object();
+    json_object *content = json_object_new_object();
+    json_object_object_add(content, "html5Preference",
+                           json_object_new_string("HTML5_PREF_WANTS"));
+    json_object_object_add(playback, "contentPlaybackContext", content);
+    json_object_object_add(root, "playbackContext", playback);
+    json_object_object_add(root, "contentCheckOk", json_object_new_boolean(1));
+    json_object_object_add(root, "racyCheckOk", json_object_new_boolean(1));
+
+    gchar *copy = g_strdup(json_object_to_json_string_ext(
+        root, JSON_C_TO_STRING_PLAIN));
+    json_object_put(root);
+    return copy;
+}
+
+static json_object *
+inner_tube_request_player(CURL *curl, const gchar *video_id,
+                          const gchar *visitor_data,
+                          GCancellable *cancellable, gchar **error_out)
+{
+    gchar *body = inner_tube_player_body(video_id);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: */*");
+    headers = curl_slist_append(headers, "Accept-Language: en-us,en;q=0.5");
+    headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
+    headers = curl_slist_append(headers, "X-Youtube-Client-Name: " INNERTUBE_CLIENT_NAME);
+    headers = curl_slist_append(headers, "X-Youtube-Client-Version: " INNERTUBE_CLIENT_VERSION);
+    gchar *visitor_header = g_strdup_printf("X-Goog-Visitor-Id: %s",
+                                            visitor_data);
+    headers = curl_slist_append(headers, visitor_header);
+
+    GByteArray *raw = inner_tube_perform(
+        curl, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        INNERTUBE_USER_AGENT, body, headers, cancellable, error_out);
+    curl_slist_free_all(headers);
+    g_free(visitor_header);
+    g_free(body);
+    if (!raw)
+        return NULL;
+
+    json_tokener *tok = json_tokener_new();
+    json_object *result = json_tokener_parse_ex(tok, (const gchar *)raw->data,
+                                                (int)raw->len);
+    json_tokener_free(tok);
+    g_byte_array_free(raw, TRUE);
+
+    if (!result || !json_object_is_type(result, json_type_object)) {
+        if (result)
+            json_object_put(result);
+        *error_out = g_strdup("player response was not valid JSON");
+        return NULL;
+    }
+
+    json_object *status_obj = NULL;
+    const gchar *status = NULL;
+    const gchar *reason = NULL;
+    if (json_object_object_get_ex(result, "playabilityStatus", &status_obj) &&
+        json_object_is_type(status_obj, json_type_object)) {
+        json_object *v = NULL;
+        if (json_object_object_get_ex(status_obj, "status", &v))
+            status = json_object_get_string(v);
+        if (json_object_object_get_ex(status_obj, "reason", &v))
+            reason = json_object_get_string(v);
+    }
+    if (status && g_strcmp0(status, "OK") != 0) {
+        *error_out = g_strdup_printf("player status %s%s%s", status,
+                                     reason ? ": " : "",
+                                     reason ? reason : "");
+        json_object_put(result);
+        return NULL;
+    }
+
+    FtStreamQualitySet *set = ft_api_parse_stream_qualities(result);
+    if (!set) {
+        *error_out = g_strdup("player response had no usable formats");
+        json_object_put(result);
+        return NULL;
+    }
+    ft_stream_quality_set_free(set);
+    return result;
+}
+
+typedef struct {
+    gchar *video_id;
+    FtApiCallback callback;
+    gpointer user_data;
+} FtInnerTubeRequest;
+
+static void
+ft_inner_tube_request_free(FtInnerTubeRequest *req)
+{
+    if (!req)
+        return;
+    g_clear_pointer(&req->video_id, g_free);
+    g_free(req);
+}
+
+static gboolean
+inner_tube_error_is_retryable(const gchar *error)
+{
+    if (!error)
+        return TRUE;
+    if (strstr(error, "cancelled"))
+        return FALSE;
+    /* A definitive rejection of the video itself will not change on retry. */
+    if (strstr(error, "player status ERROR"))
+        return FALSE;
+    return TRUE;
+}
+
+static void
+ft_inner_tube_worker(GTask *task, gpointer source_object, gpointer task_data,
+                     GCancellable *cancellable)
+{
+    (void)task; (void)source_object;
+    FtInnerTubeRequest *req = task_data;
+    ft_api_ensure_curl_init();
+
+    json_object *result = NULL;
+    gchar *error = NULL;
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        error = g_strdup("failed to init curl");
+        goto done;
+    }
+
+    gchar *visitor = inner_tube_visitor_data_dup();
+    if (!visitor) {
+        visitor = inner_tube_fetch_visitor_data(curl, req->video_id,
+                                                cancellable, &error);
+        if (!visitor)
+            goto done;
+        inner_tube_visitor_data_remember(visitor);
+    }
+
+    /* YouTube intermittently answers the player request with LOGIN_REQUIRED
+     * "confirm you're not a bot" for one request even when the visitor is
+     * valid; an immediate retry usually succeeds.  Try twice with the current
+     * visitor, then once more with a fresh visitor before falling back to the
+     * slow yt-dlp path. */
+    gboolean refreshed_visitor = FALSE;
+    guint same_visitor_failures = 0;
+    for (;;) {
+        if (ft_api_is_shutting_down() ||
+            (cancellable && g_cancellable_is_cancelled(cancellable))) {
+            g_clear_pointer(&error, g_free);
+            error = g_strdup("cancelled");
+            break;
+        }
+
+        g_clear_pointer(&error, g_free);
+        result = inner_tube_request_player(curl, req->video_id, visitor,
+                                           cancellable, &error);
+        if (result)
+            break;
+
+        if (ft_api_is_shutting_down() ||
+            (cancellable && g_cancellable_is_cancelled(cancellable))) {
+            g_clear_pointer(&error, g_free);
+            error = g_strdup("cancelled");
+            break;
+        }
+        if (!inner_tube_error_is_retryable(error))
+            break;
+
+        same_visitor_failures++;
+        if (same_visitor_failures < 2)
+            continue;
+        if (refreshed_visitor)
+            break;
+
+        /* The cached visitor may have gone stale; retry with a new one. */
+        refreshed_visitor = TRUE;
+        same_visitor_failures = 0;
+        inner_tube_visitor_data_forget();
+        g_clear_pointer(&visitor, g_free);
+        g_clear_pointer(&error, g_free);
+        visitor = inner_tube_fetch_visitor_data(curl, req->video_id,
+                                                cancellable, &error);
+        if (!visitor)
+            break;
+        inner_tube_visitor_data_remember(visitor);
+    }
+    g_free(visitor);
+    curl_easy_cleanup(curl);
+
+done:
+    api_post_result(req->callback, result, error, req->user_data);
+    ft_api_worker_end();
+}
+
+static void
+ft_api_extract_stream_url_innertube_only(FtApp *app, const gchar *video_id,
+                                         FtApiCallback callback,
+                                         gpointer user_data)
+{
+    g_return_if_fail(app && video_id && callback);
+    if (ft_api_is_shutting_down()) {
+        callback(NULL, "cancelled", user_data);
+        return;
+    }
+
+    FtInnerTubeRequest *req = g_new0(FtInnerTubeRequest, 1);
+    req->video_id = g_strdup(video_id);
+    req->callback = callback;
+    req->user_data = user_data;
+
+    ft_api_worker_begin();
+    GTask *task = g_task_new(NULL, ft_api_shutdown_cancellable(), NULL, NULL);
+    g_task_set_task_data(task, req, (GDestroyNotify)ft_inner_tube_request_free);
+    g_task_run_in_thread(task, ft_inner_tube_worker);
+    g_object_unref(task);
+}
+
 typedef struct {
     gchar *video_id;
     FtApiCallback callback;
@@ -495,23 +1193,6 @@ ft_ytdlp_request_free(FtYtDlpRequest *req)
     if (!req) return;
     g_clear_pointer(&req->video_id, g_free);
     g_free(req);
-}
-
-static gboolean
-ft_ytdlp_invoke_callback(gpointer user_data)
-{
-    typedef struct {
-        FtApiCallback cb;
-        json_object *result;
-        gchar *error;
-        gpointer user_data;
-    } CbData;
-    CbData *cd = user_data;
-    if (cd->cb) cd->cb(cd->result, cd->error, cd->user_data);
-    if (cd->result) json_object_put(cd->result);
-    g_clear_pointer(&cd->error, g_free);
-    g_free(cd);
-    return G_SOURCE_REMOVE;
 }
 
 static gboolean
@@ -579,13 +1260,13 @@ resolve_ytdlp_program(void)
     return NULL;
 }
 
-/* Runs yt-dlp once.  A non-NULL extractor_args is passed to --extractor-args,
- * e.g. "youtube:player_client=android". */
+/* Runs yt-dlp once through GSubprocess so shutdown can cancel it and force
+ * the child to exit instead of blocking for the full retry timeout. */
 static gboolean
-ytdlp_spawn_sync(const gchar *program, const gchar *url,
-                 const gchar *extractor_args,
-                 gchar **stdout_str, gchar **stderr_str,
-                 gint *wait_status, GError **spawn_err)
+ytdlp_run(const gchar *program, const gchar *url,
+          const gchar *extractor_args, GCancellable *cancellable,
+          gchar **stdout_str, gchar **stderr_str, gboolean *exit_ok,
+          GError **spawn_err)
 {
     /* Prefer hardware-decodable H.264, then VP9, and never let yt-dlp fall
      * back to AV1 (1080p60 AV1 cannot be software-decoded smoothly here).
@@ -624,20 +1305,61 @@ ytdlp_spawn_sync(const gchar *program, const gchar *url,
     g_ptr_array_add(argv, (gpointer)url);
     g_ptr_array_add(argv, NULL);
 
-    gboolean ok = g_spawn_sync(NULL, (gchar **)argv->pdata, NULL,
-                               G_SPAWN_SEARCH_PATH, NULL, NULL,
-                               stdout_str, stderr_str, wait_status, spawn_err);
+    if (g_cancellable_is_cancelled(cancellable)) {
+        g_set_error_literal(spawn_err, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "cancelled");
+        g_ptr_array_free(argv, TRUE);
+        return FALSE;
+    }
+
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_newv((const gchar * const *)argv->pdata,
+                                          G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                          G_SUBPROCESS_FLAGS_STDERR_PIPE,
+                                          &err);
     g_ptr_array_free(argv, TRUE);
-    return ok;
+    if (!proc) {
+        g_propagate_error(spawn_err, err);
+        return FALSE;
+    }
+
+    gchar *out = NULL, *errout = NULL;
+    gboolean communicated = g_subprocess_communicate_utf8(proc, NULL,
+                                                          cancellable,
+                                                          &out, &errout,
+                                                          &err);
+    if (!communicated) {
+        gboolean cancelled = g_cancellable_is_cancelled(cancellable) ||
+            g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        if (cancelled)
+            g_subprocess_force_exit(proc);
+        g_subprocess_wait(proc, NULL, NULL);
+        if (cancelled)
+            g_set_error_literal(spawn_err, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                "cancelled");
+        else
+            g_propagate_error(spawn_err, err);
+        g_free(out);
+        g_free(errout);
+        g_object_unref(proc);
+        return FALSE;
+    }
+
+    *exit_ok = g_subprocess_get_if_exited(proc) &&
+               g_subprocess_get_exit_status(proc) == 0;
+    *stdout_str = out;
+    *stderr_str = errout;
+    g_object_unref(proc);
+    return TRUE;
 }
 
-/* Spawns yt-dlp synchronously; we are already on a GTask worker thread.
- * g_spawn_sync() reaps the child, unlike G_SPAWN_DO_NOT_REAP_CHILD. */
+/* Spawns yt-dlp on a GTask worker thread.  Cancellation is wired through the
+ * process-wide shutdown cancellable. */
 static void
 ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
                 GCancellable *cancellable)
 {
-    (void)task; (void)source_object; (void)cancellable;
+    (void)task; (void)source_object;
     FtYtDlpRequest *req = task_data;
 
     json_object *result = NULL;
@@ -649,7 +1371,6 @@ ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
      * stack pointers when yt-dlp is missing. */
     gchar *stdout_str = NULL;
     gchar *stderr_str = NULL;
-    gint wait_status = 0;
     GError *spawn_err = NULL;
 
     if (!program) {
@@ -657,34 +1378,47 @@ ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
         goto done;
     }
 
-    /* mediaconnect is consistently faster and is less likely to trigger the
-     * web bot check.  The default, TV, and Android clients remain fallbacks. */
+    /* VISIONOS is the fastest client that still exposes the full adaptive
+     * ladder.  Keep a couple of alternates for when YouTube temporarily
+     * rejects one client. */
     static const gchar *const extractor_args[] = {
-        "youtube:player_client=mediaconnect",
+        "youtube:player_client=visionos",
+        "youtube:player_client=android_vr",
         NULL,
-        "youtube:player_client=tv_embedded",
-        "youtube:player_client=android,web",
-        "youtube:player_client=android",
+        "youtube:player_client=web_safari",
     };
 
     for (guint attempt = 0; attempt < G_N_ELEMENTS(extractor_args) && !result; attempt++) {
+        if (g_cancellable_is_cancelled(cancellable) ||
+            ft_api_is_shutting_down()) {
+            g_clear_pointer(&error, g_free);
+            error = g_strdup("cancelled");
+            break;
+        }
+
         g_clear_pointer(&stdout_str, g_free);
         g_clear_pointer(&stderr_str, g_free);
         g_clear_pointer(&error, g_free);
         g_clear_error(&spawn_err);
-        wait_status = 0;
+        gboolean exit_ok = FALSE;
 
-        gboolean ok = ytdlp_spawn_sync(program, url, extractor_args[attempt],
-                                       &stdout_str, &stderr_str,
-                                       &wait_status, &spawn_err);
+        gboolean ok = ytdlp_run(program, url, extractor_args[attempt],
+                                cancellable, &stdout_str, &stderr_str,
+                                &exit_ok, &spawn_err);
         if (!ok) {
-            error = g_strdup_printf("failed to run yt-dlp: %s",
-                                    spawn_err ? spawn_err->message : "unknown error");
+            if (g_error_matches(spawn_err, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+                g_cancellable_is_cancelled(cancellable) ||
+                ft_api_is_shutting_down()) {
+                error = g_strdup("cancelled");
+            } else {
+                error = g_strdup_printf("failed to run yt-dlp: %s",
+                                        spawn_err ? spawn_err->message
+                                                  : "unknown error");
+            }
             break;
         }
 
-        if (!g_spawn_check_wait_status(wait_status, NULL) ||
-            !stdout_str || !*stdout_str) {
+        if (!exit_ok || !stdout_str || !*stdout_str) {
             gchar *tail = g_strdup(stderr_str ? stderr_str : "");
             g_strstrip(tail);
             if (strlen(tail) > 300)
@@ -707,20 +1441,10 @@ done:
     g_free(url);
     g_free(stdout_str);
     g_free(stderr_str);
+    g_clear_error(&spawn_err);
 
-    typedef struct {
-        FtApiCallback cb;
-        json_object *result;
-        gchar *error;
-        gpointer user_data;
-    } CbData;
-    CbData *cd = g_new0(CbData, 1);
-    cd->cb = req->callback;
-    cd->result = result;
-    cd->error = error;
-    cd->user_data = req->user_data;
-
-    g_idle_add((GSourceFunc)ft_ytdlp_invoke_callback, cd);
+    api_post_result(req->callback, result, error, req->user_data);
+    ft_api_worker_end();
 }
 
 void
@@ -728,13 +1452,18 @@ ft_api_extract_stream_url_ytdlp_only(FtApp *app, const gchar *video_id,
                                      FtApiCallback callback, gpointer user_data)
 {
     g_return_if_fail(app && video_id && callback);
+    if (ft_api_is_shutting_down()) {
+        callback(NULL, "cancelled", user_data);
+        return;
+    }
 
     FtYtDlpRequest *req = g_new0(FtYtDlpRequest, 1);
     req->video_id = g_strdup(video_id);
     req->callback = callback;
     req->user_data = user_data;
 
-    GTask *task = g_task_new(NULL, NULL, NULL, NULL);
+    ft_api_worker_begin();
+    GTask *task = g_task_new(NULL, ft_api_shutdown_cancellable(), NULL, NULL);
     g_task_set_task_data(task, req, (GDestroyNotify)ft_ytdlp_request_free);
     g_task_run_in_thread(task, ft_ytdlp_worker);
     g_object_unref(task);
@@ -743,15 +1472,18 @@ ft_api_extract_stream_url_ytdlp_only(FtApp *app, const gchar *video_id,
 /*
  * Successful resolver responses are cached for four hours; one entry holds the
  * entire quality ladder, so switching quality or revisiting a video costs
- * nothing.  Concurrent requests for the same id wait on one in-flight yt-dlp
- * process instead of spawning another.
+ * nothing.  Concurrent requests for the same id wait on one in-flight
+ * resolver instead of spawning another process.
  */
 
 #define FT_STREAM_CACHE_TTL_US (4 * G_TIME_SPAN_HOUR)
+#define FT_STREAM_CACHE_MAX_ENTRIES 64
+#define FT_STREAM_DISK_CACHE_MAX_FILES 256
 
 typedef struct {
     json_object *result;
     gint64 stored_us;
+    guint64 last_used;
 } StreamCacheEntry;
 
 typedef struct {
@@ -773,6 +1505,7 @@ typedef struct {
 static GHashTable *g_stream_cache = NULL;
 static GHashTable *g_stream_pending = NULL;
 static GMutex g_stream_mutex;
+static guint64 g_stream_use_seq = 0;
 
 static void
 stream_cache_entry_free(gpointer data)
@@ -832,7 +1565,42 @@ stream_cache_lookup_locked(const gchar *video_id)
         g_hash_table_remove(g_stream_cache, video_id);
         return NULL;
     }
+    entry->last_used = ++g_stream_use_seq;
     return entry->result;
+}
+
+/* Caller holds g_stream_mutex.  Inserts an owned reference and evicts the
+ * least-recently-used entry when the memory cache is full. */
+static void
+stream_cache_insert_locked(const gchar *video_id, json_object *result)
+{
+    if (!video_id || !result)
+        return;
+    ensure_stream_tables_locked();
+
+    if (!g_hash_table_contains(g_stream_cache, video_id) &&
+        g_hash_table_size(g_stream_cache) >= FT_STREAM_CACHE_MAX_ENTRIES) {
+        GHashTableIter iter;
+        gpointer key, value;
+        gchar *victim = NULL;
+        guint64 oldest = G_MAXUINT64;
+        g_hash_table_iter_init(&iter, g_stream_cache);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            StreamCacheEntry *e = value;
+            if (e->last_used < oldest) {
+                oldest = e->last_used;
+                victim = key;
+            }
+        }
+        if (victim)
+            g_hash_table_remove(g_stream_cache, victim);
+    }
+
+    StreamCacheEntry *entry = g_new0(StreamCacheEntry, 1);
+    entry->result = json_object_get(result);
+    entry->stored_us = g_get_monotonic_time();
+    entry->last_used = ++g_stream_use_seq;
+    g_hash_table_replace(g_stream_cache, g_strdup(video_id), entry);
 }
 
 /* A video id is part of a cache path, so accept only the YouTube alphabet. */
@@ -906,6 +1674,71 @@ stream_disk_cache_load(const gchar *video_id)
     return result;
 }
 
+/* Removes expired files from the disk cache and bounds the total file count.
+ * Called after each successful store; the directory is normally tiny. */
+static void
+stream_disk_cache_sweep(void)
+{
+    gchar *dir = g_build_filename(g_get_user_cache_dir(), "openlecture",
+                                  "streams", NULL);
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        g_free(dir);
+        return;
+    }
+
+    typedef struct {
+        gchar *path;
+        gint64 mtime;
+    } DiskEntry;
+    GArray *remaining = g_array_new(FALSE, FALSE, sizeof(DiskEntry));
+    gint64 now = g_get_real_time();
+    const gchar *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(name, ".json"))
+            continue;
+        gchar *path = g_build_filename(dir, name, NULL);
+        GStatBuf st;
+        if (g_stat(path, &st) != 0) {
+            g_free(path);
+            continue;
+        }
+        gint64 age = now - (gint64)st.st_mtime * G_USEC_PER_SEC;
+        if (age < 0 || age > FT_STREAM_CACHE_TTL_US) {
+            g_unlink(path);
+            g_free(path);
+            continue;
+        }
+        DiskEntry e = { path, (gint64)st.st_mtime };
+        g_array_append_val(remaining, e);
+    }
+    g_dir_close(d);
+
+    if (remaining->len > FT_STREAM_DISK_CACHE_MAX_FILES) {
+        /* Sort newest first, then delete everything past the cap. */
+        for (guint i = 0; i < remaining->len; i++) {
+            for (guint j = i + 1; j < remaining->len; j++) {
+                DiskEntry *a = &g_array_index(remaining, DiskEntry, i);
+                DiskEntry *b = &g_array_index(remaining, DiskEntry, j);
+                if (b->mtime > a->mtime) {
+                    DiskEntry tmp = *a;
+                    *a = *b;
+                    *b = tmp;
+                }
+            }
+        }
+        for (guint i = FT_STREAM_DISK_CACHE_MAX_FILES;
+             i < remaining->len; i++) {
+            DiskEntry *e = &g_array_index(remaining, DiskEntry, i);
+            g_unlink(e->path);
+        }
+    }
+    for (guint i = 0; i < remaining->len; i++)
+        g_free(g_array_index(remaining, DiskEntry, i).path);
+    g_array_free(remaining, TRUE);
+    g_free(dir);
+}
+
 static void
 stream_disk_cache_store(const gchar *video_id, json_object *result)
 {
@@ -924,6 +1757,7 @@ stream_disk_cache_store(const gchar *video_id, json_object *result)
     }
     g_free(dir);
     g_free(path);
+    stream_disk_cache_sweep();
 }
 
 static StreamDelivery *
@@ -946,10 +1780,18 @@ stream_delivery_add(StreamDelivery *delivery, FtApiCallback callback,
     g_ptr_array_add(delivery->waiters, waiter);
 }
 
-static gboolean
-stream_delivery_idle(gpointer user_data)
+static void
+stream_delivery_invoke(gpointer user_data)
 {
     StreamDelivery *delivery = user_data;
+    if (ft_api_is_shutting_down()) {
+        if (delivery->result) {
+            json_object_put(delivery->result);
+            delivery->result = NULL;
+        }
+        if (!delivery->error)
+            delivery->error = g_strdup("cancelled");
+    }
 
     for (guint i = 0; i < delivery->waiters->len; i++) {
         StreamWaiter *waiter = g_ptr_array_index(delivery->waiters, i);
@@ -962,7 +1804,6 @@ stream_delivery_idle(gpointer user_data)
     g_clear_pointer(&delivery->error, g_free);
     g_ptr_array_unref(delivery->waiters);
     g_free(delivery);
-    return G_SOURCE_REMOVE;
 }
 
 /* Store the response and wake every waiter, including those that joined while
@@ -972,19 +1813,18 @@ stream_resolve_finish(const gchar *video_id, json_object *result,
                       const gchar *error)
 {
     GPtrArray *waiters = NULL;
+    gboolean cancelled = ft_api_is_shutting_down();
+    json_object *deliver_result = cancelled ? NULL : result;
+    const gchar *deliver_error = cancelled ? "cancelled" : error;
 
-    if (result)
-        stream_disk_cache_store(video_id, result);
+    if (deliver_result)
+        stream_disk_cache_store(video_id, deliver_result);
 
     g_mutex_lock(&g_stream_mutex);
     ensure_stream_tables_locked();
 
-    if (result) {
-        StreamCacheEntry *entry = g_new0(StreamCacheEntry, 1);
-        entry->result = json_object_get(result);
-        entry->stored_us = g_get_monotonic_time();
-        g_hash_table_replace(g_stream_cache, g_strdup(video_id), entry);
-    }
+    if (deliver_result)
+        stream_cache_insert_locked(video_id, deliver_result);
 
     StreamPending *pending = g_hash_table_lookup(g_stream_pending, video_id);
     if (pending) {
@@ -1000,7 +1840,8 @@ stream_resolve_finish(const gchar *video_id, json_object *result,
     for (guint i = 0; i < waiters->len; i++) {
         StreamWaiter *waiter = g_ptr_array_index(waiters, i);
         if (waiter->callback)
-            waiter->callback(result, error, waiter->user_data);
+            waiter->callback(deliver_result, deliver_error,
+                             waiter->user_data);
     }
     g_ptr_array_unref(waiters);
 }
@@ -1024,7 +1865,7 @@ stream_deliver_locked(json_object *result, FtApiCallback callback,
 {
     StreamDelivery *delivery = stream_delivery_new(json_object_get(result), NULL);
     stream_delivery_add(delivery, callback, user_data);
-    g_idle_add(stream_delivery_idle, delivery);
+    api_post_to_main(stream_delivery_invoke, delivery);
 }
 
 gboolean
@@ -1149,6 +1990,13 @@ on_ytdlp_result_or_fallback(json_object *result, const gchar *error, gpointer ud
         return;
     }
 
+    if (ft_api_is_shutting_down()) {
+        if (c->final_cb)
+            c->final_cb(NULL, "cancelled", c->final_user_data);
+        fallback_ctx_free(c);
+        return;
+    }
+
     g_free(c->ytdlp_error);
     c->ytdlp_error = g_strdup(error ? error : "unknown error");
     g_warning("yt-dlp extraction failed (%s), trying Invidious", c->ytdlp_error);
@@ -1158,19 +2006,51 @@ on_ytdlp_result_or_fallback(json_object *result, const gchar *error, gpointer ud
     g_free(inv_path);
 }
 
+static void
+on_innertube_result_or_ytdlp(json_object *result, const gchar *error,
+                             gpointer ud)
+{
+    FallbackCtx *c = ud;
+
+    if (result && !error) {
+        if (c->final_cb)
+            c->final_cb(result, NULL, c->final_user_data);
+        fallback_ctx_free(c);
+        return;
+    }
+
+    if (ft_api_is_shutting_down() ||
+        (error && g_strcmp0(error, "cancelled") == 0)) {
+        if (c->final_cb)
+            c->final_cb(NULL, "cancelled", c->final_user_data);
+        fallback_ctx_free(c);
+        return;
+    }
+
+    g_debug("direct stream resolution failed (%s), trying yt-dlp",
+            error ? error : "unknown error");
+    ft_api_extract_stream_url_ytdlp_only(c->app, c->video_id,
+                                         on_ytdlp_result_or_fallback, c);
+}
+
 /*
- * yt-dlp is attempted first because it copes with YouTube's frequent player
- * changes; if it is missing or blocked we fall back to Invidious.  On success
- * the callback's result is borrowed and must not be unreffed.
+ * The direct InnerTube player request is attempted first because it resolves
+ * in a fraction of the time of a yt-dlp process.  If YouTube rejects it, the
+ * yt-dlp resolver and finally Invidious are tried.  On success the callback's
+ * result is borrowed and must not be unreffed.
  *
- * The result is a yt-dlp "formats" array or Invidious "formatStreams" /
- * "adaptiveFormats"; watch.c understands all three.
+ * The result is a yt-dlp "formats" array, InnerTube "streamingData", or
+ * Invidious "formatStreams"/"adaptiveFormats"; watch.c understands all three.
  */
 void
 ft_api_extract_stream_url(FtApp *app, const gchar *video_id,
                           FtApiCallback callback, gpointer user_data)
 {
     g_return_if_fail(app && video_id && callback);
+    if (ft_api_is_shutting_down()) {
+        api_post_result(callback, NULL, g_strdup("cancelled"), user_data);
+        return;
+    }
 
     g_mutex_lock(&g_stream_mutex);
     ensure_stream_tables_locked();
@@ -1217,10 +2097,7 @@ ft_api_extract_stream_url(FtApp *app, const gchar *video_id,
             return;
         }
 
-        StreamCacheEntry *entry = g_new0(StreamCacheEntry, 1);
-        entry->result = disk;
-        entry->stored_us = g_get_monotonic_time();
-        g_hash_table_replace(g_stream_cache, g_strdup(video_id), entry);
+        stream_cache_insert_locked(video_id, disk);
 
         stream_deliver_locked(disk, callback, user_data);
         g_mutex_unlock(&g_stream_mutex);
@@ -1263,20 +2140,68 @@ ft_api_extract_stream_url(FtApp *app, const gchar *video_id,
     ctx->final_cb = on_stream_resolve_finished;
     ctx->final_user_data = g_strdup(video_id);
 
-    ft_api_extract_stream_url_ytdlp_only(app, video_id,
-                                         on_ytdlp_result_or_fallback, ctx);
+    ft_api_extract_stream_url_innertube_only(
+        app, video_id, on_innertube_result_or_ytdlp, ctx);
 }
 
 void
 ft_api_shutdown(void)
 {
+    g_mutex_lock(&g_lifecycle_mutex);
+    g_shutting_down = TRUE;
+    if (!g_shutdown_cancellable)
+        g_shutdown_cancellable = g_cancellable_new();
+    g_cancellable_cancel(g_shutdown_cancellable);
+    while (g_active_workers > 0)
+        g_cond_wait(&g_lifecycle_cond, &g_lifecycle_mutex);
+    g_mutex_unlock(&g_lifecycle_mutex);
+
+    /* Deliver (as cancellations) any main-thread callbacks already queued.
+     * Callbacks may queue follow-up dispatches, so repeat until empty. */
+    for (;;) {
+        api_drain_dispatches();
+        g_mutex_lock(&g_dispatch_mutex);
+        gboolean empty = (g_pending_dispatches == NULL);
+        g_mutex_unlock(&g_dispatch_mutex);
+        if (empty)
+            break;
+    }
+
+    /* Wake any stream waiters that never got a callback. */
+    GPtrArray *pending_waiters = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)g_ptr_array_unref);
     g_mutex_lock(&g_stream_mutex);
+    if (g_stream_pending) {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, g_stream_pending);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            StreamPending *pending = value;
+            if (pending->waiters)
+                g_ptr_array_add(pending_waiters,
+                                g_ptr_array_ref(pending->waiters));
+        }
+    }
     g_clear_pointer(&g_stream_cache, g_hash_table_destroy);
     g_clear_pointer(&g_stream_pending, g_hash_table_destroy);
     g_mutex_unlock(&g_stream_mutex);
 
+    for (guint i = 0; i < pending_waiters->len; i++) {
+        GPtrArray *waiters = g_ptr_array_index(pending_waiters, i);
+        for (guint j = 0; j < waiters->len; j++) {
+            StreamWaiter *waiter = g_ptr_array_index(waiters, j);
+            if (waiter->callback)
+                waiter->callback(NULL, "cancelled", waiter->user_data);
+        }
+    }
+    g_ptr_array_unref(pending_waiters);
+
+    g_mutex_lock(&g_instance_mutex);
     g_clear_pointer(&g_last_working_instance, g_free);
-    g_mutex_clear(&g_instance_mutex);
+    g_mutex_unlock(&g_instance_mutex);
+    g_mutex_lock(&g_visitor_data_mutex);
+    g_clear_pointer(&g_visitor_data, g_free);
+    g_mutex_unlock(&g_visitor_data_mutex);
     /* No curl_global_cleanup(): thumbnail workers may still be finishing, and
      * tearing libcurl down under them is undefined behaviour. */
 }

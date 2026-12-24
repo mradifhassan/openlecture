@@ -14,6 +14,10 @@ void ft_thumb_async_load_picture(GtkWidget *picture,
                                  const gchar *video_id,
                                  const gchar *url);
 
+/* TRUE when the picture already has a live request token (pending or loaded).
+ * A failed fetch clears the token so the next load retries. */
+gboolean ft_thumb_async_picture_has_request(GtkWidget *picture);
+
 /* Best thumbnail URL for a video, without a network request.  Caller frees. */
 gchar *ft_thumb_best_url(const gchar *video_id, const gchar *url);
 

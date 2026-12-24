@@ -22,6 +22,7 @@ struct _FtVideoCard {
     GtkWidget *avatar_label;
     GtkWidget *remove_button;
     gboolean removable;
+    gchar *thumb_key;           /* owned: video id + thumbnail URL */
 };
 
 G_DEFINE_TYPE(FtVideoCard, ft_video_card, GTK_TYPE_BOX)
@@ -234,10 +235,22 @@ ft_video_card_set_video(FtVideoCard *card, FtVideo *video)
 
     /* Disk cache, network and decode all happen on a worker; the picture's
      * request token drops stale results.  Missing catalog URLs are synthesized
-     * from the video id inside the loader. */
-    ft_thumb_async_load_picture(card->picture,
-                                v ? v->id : NULL,
-                                v ? v->thumbnail : NULL);
+     * from the video id inside the loader.  Metadata-only updates leave the
+     * thumbnail request untouched; a failed request clears its token so this
+     * check lets the next update retry. */
+    gchar *thumb_key = g_strdup_printf("%s|%s",
+                                       v && v->id ? v->id : "",
+                                       v && v->thumbnail ? v->thumbnail : "");
+    if (g_strcmp0(card->thumb_key, thumb_key) != 0 ||
+        !ft_thumb_async_picture_has_request(card->picture)) {
+        g_free(card->thumb_key);
+        card->thumb_key = thumb_key;
+        ft_thumb_async_load_picture(card->picture,
+                                    v ? v->id : NULL,
+                                    v ? v->thumbnail : NULL);
+    } else {
+        g_free(thumb_key);
+    }
 }
 
 FtVideo *
@@ -415,6 +428,7 @@ ft_video_card_dispose(GObject *object)
 {
     FtVideoCard *card = FT_VIDEO_CARD(object);
     g_clear_pointer(&card->video, ft_video_free);
+    g_clear_pointer(&card->thumb_key, g_free);
     G_OBJECT_CLASS(ft_video_card_parent_class)->dispose(object);
 }
 

@@ -7,4 +7,5 @@ catalog_data_sources = files(
   'logical_beliefs.c',
   'organic_chemistry_tutor.c',
   'mit_ocw.c',
+  'aloronxyz.c',
 )

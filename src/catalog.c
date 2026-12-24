@@ -152,6 +152,20 @@ ft_catalog_get_channel_by_id(GHashTable *catalog, const gchar *channel_id)
     return g_hash_table_lookup(catalog, channel_id);
 }
 
+gchar *
+ft_format_duration(gint64 seconds)
+{
+    if (seconds < 0)
+        seconds = 0;
+    gint64 h = seconds / 3600;
+    gint64 m = (seconds % 3600) / 60;
+    gint64 s = seconds % 60;
+    if (h > 0)
+        return g_strdup_printf("%" G_GINT64_FORMAT ":%02" G_GINT64_FORMAT
+                               ":%02" G_GINT64_FORMAT, h, m, s);
+    return g_strdup_printf("%" G_GINT64_FORMAT ":%02" G_GINT64_FORMAT, m, s);
+}
+
 /* Maps a "Subject: ..." line to a feed category. */
 const gchar *
 ft_classify_subject(const gchar *description)

@@ -15,6 +15,23 @@ static const gint quality_heights[FT_STREAM_QUALITY_COUNT] = {
     1080, 720, 480, 360
 };
 
+static gboolean
+url_is_http(const gchar *url)
+{
+    return url &&
+           (g_str_has_prefix(url, "http://") ||
+            g_str_has_prefix(url, "https://"));
+}
+
+static gint
+json_int_member(json_object *obj, const gchar *key, gint fallback)
+{
+    json_object *v = NULL;
+    if (!json_object_object_get_ex(obj, key, &v))
+        return fallback;
+    return json_object_get_int(v);
+}
+
 static const gchar *
 json_string_member(json_object *obj, const gchar *key)
 {
@@ -25,12 +42,12 @@ json_string_member(json_object *obj, const gchar *key)
 }
 
 static gint
-json_int_member(json_object *obj, const gchar *key, gint fallback)
+audio_bitrate(json_object *fmt)
 {
-    json_object *v = NULL;
-    if (!json_object_object_get_ex(obj, key, &v))
-        return fallback;
-    return json_object_get_int(v);
+    gint abr = json_int_member(fmt, "abr", 0);
+    if (abr > 0)
+        return abr;
+    return json_int_member(fmt, "bitrate", 0);
 }
 
 static gint
@@ -124,7 +141,7 @@ pick_from_array(json_object *arr, int mode)
             if (!json_object_object_get_ex(fmt, "url", &url))
                 continue;
             const gchar *u = json_object_get_string(url);
-            if (!u || !*u)
+            if (!url_is_http(u))
                 continue;
 
             gboolean hv = FALSE, ha = FALSE;
@@ -136,9 +153,10 @@ pick_from_array(json_object *arr, int mode)
             if (mode == PICK_VIDEO && !hv)
                 continue;
 
-            /* Pass 0 prefers https URLs (chrome-extension:// pairs are not
-             * directly playable by FFmpeg). */
-            if (pass == 0 && !g_str_has_prefix(u, "http"))
+            /* Pass 0 prefers https; pass 1 also allows plain http.  Both
+             * reject non-HTTP schemes (e.g. chrome-extension:// pairs) that
+             * FFmpeg cannot open. */
+            if (pass == 0 && !g_str_has_prefix(u, "https://"))
                 continue;
             return u;
         }
@@ -184,8 +202,11 @@ ft_api_find_stream_url(json_object *result)
         return u;
 
     json_object *url = NULL;
-    if (json_object_object_get_ex(result, "url", &url))
-        return json_object_get_string(url);
+    if (json_object_object_get_ex(result, "url", &url)) {
+        const gchar *u = json_object_get_string(url);
+        if (url_is_http(u))
+            return u;
+    }
 
     return NULL;
 }
@@ -198,7 +219,7 @@ typedef struct {
 static void
 candidate_offer(UrlCandidate *c, const gchar *url, gint score)
 {
-    if (!url || !g_str_has_prefix(url, "http"))
+    if (!url_is_http(url))
         return;
     if (c->url && c->score >= score)
         return;
@@ -245,10 +266,19 @@ audio_track_bonus(json_object *fmt)
             bonus -= 200000;
         if (name && *name) {
             gchar *lower = g_ascii_strdown(name, -1);
+            if (strstr(lower, "dubbed") || strstr(lower, "auto-dub"))
+                bonus -= 200000;
             if (strstr(lower, "original") || strstr(lower, "default"))
                 bonus += 50000;
             g_free(lower);
         }
+        json_object *flag = NULL;
+        if (json_object_object_get_ex(track, "isAutoDubbed", &flag) &&
+            json_object_get_boolean(flag))
+            bonus -= 200000;
+        if (json_object_object_get_ex(track, "audioIsDefault", &flag) &&
+            json_object_get_boolean(flag))
+            bonus += 50000;
     }
 
     return bonus;
@@ -272,7 +302,7 @@ parse_format_array(UrlCandidate adaptive[FT_STREAM_QUALITY_COUNT],
             continue;
 
         const gchar *url = json_string_member(fmt, "url");
-        if (!url || !g_str_has_prefix(url, "http"))
+        if (!url_is_http(url))
             continue;
 
         gboolean has_video = FALSE, has_audio = FALSE;
@@ -324,8 +354,9 @@ parse_format_array(UrlCandidate adaptive[FT_STREAM_QUALITY_COUNT],
                 ascore += 50;
             if (type && strstr(type, "mp4"))
                 ascore += 50;
-            ascore += json_int_member(fmt, "abr", 0) * 10;
-            ascore += json_int_member(fmt, "tbr", 0);
+            /* Count the effective bitrate exactly once (abr for yt-dlp /
+             * Invidious, bitrate as a fallback). */
+            ascore += audio_bitrate(fmt) * 10;
         }
 
         if (has_video && !has_audio) {
@@ -333,10 +364,7 @@ parse_format_array(UrlCandidate adaptive[FT_STREAM_QUALITY_COUNT],
             if (slot >= 0)
                 candidate_offer(&adaptive[slot], url, vscore);
         } else if (!has_video && has_audio) {
-            gint extra = json_int_member(fmt, "abr", 0) * 10 +
-                         json_int_member(fmt, "bitrate", 0);
-            candidate_offer(audio, url,
-                            ascore + extra + audio_track_bonus(fmt));
+            candidate_offer(audio, url, ascore + audio_track_bonus(fmt));
         } else if (has_video && has_audio) {
             gint slot = quality_slot_for_height(format_height(fmt));
             if (slot >= 0) {

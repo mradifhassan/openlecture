@@ -4,7 +4,10 @@
  */
 
 #include <string.h>
+#include <strings.h>
+#include <stdarg.h>
 #include <errno.h>
+#include <curl/curl.h>
 
 #include "player.h"
 #include "config.h"
@@ -54,6 +57,7 @@ struct _FtReader {
 static gboolean push_frame_idle(gpointer user_data);
 static gpointer reader_thread_fn(gpointer data);
 static void player_join_readers(FtPlayer *p);
+static void player_recover_from_error(FtPlayer *p, gdouble target);
 
 /* Seek state is shared with the decode thread, the reader threads and
  * FFmpeg's I/O interrupt callback.  The destination is read under seek_lock
@@ -131,6 +135,7 @@ ensure_network_init(void)
 {
     static gsize done = 0;
     if (g_once_init_enter(&done)) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
         avformat_network_init();
         g_once_init_leave(&done, 1);
     }
@@ -257,15 +262,21 @@ player_take_video_locked(FtPlayer *p)
     return NULL;
 }
 
+static const gchar *range_io_error_text(AVFormatContext *ctx);
+
 static void
-player_reader_error(FtPlayer *p, int err)
+player_reader_error(FtPlayer *p, int err, AVFormatContext *ctx)
 {
-    gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
-    av_strerror(err, errbuf, sizeof(errbuf));
+    char message[192];
+    const gchar *custom = range_io_error_text(ctx);
+    if (custom)
+        g_strlcpy(message, custom, sizeof(message));
+    else
+        av_strerror(err, message, sizeof(message));
 
     g_mutex_lock(&p->read_lock);
     g_free(p->last_error);
-    p->last_error = g_strdup_printf("Playback interrupted: %s", errbuf);
+    p->last_error = g_strdup_printf("Playback interrupted: %s", message);
     p->read_error = TRUE;
     p->reader_abort = TRUE;
     g_cond_broadcast(&p->read_cond);
@@ -284,7 +295,7 @@ reader_thread_fn(gpointer data)
     AVPacket *pkt = av_packet_alloc();
 
     if (!pkt) {
-        player_reader_error(p, AVERROR(ENOMEM));
+        player_reader_error(p, AVERROR(ENOMEM), NULL);
         return NULL;
     }
 
@@ -349,7 +360,7 @@ reader_thread_fn(gpointer data)
              * stays interruptible so seeks and stop remain responsive. */
             r->failures++;
             if (r->failures > 4) {
-                player_reader_error(p, ret);
+                player_reader_error(p, ret, r->ctx);
                 break;
             }
             gint delay_ms = 200 << (r->failures - 1);
@@ -365,14 +376,14 @@ done:
     return NULL;
 }
 
+static void range_format_close(AVFormatContext **fmtp);
+
 /* Main thread only, after the decode and reader threads have been joined. */
 static void
 player_close_media(FtPlayer *p)
 {
-    if (p->fmt_ctx)
-        avformat_close_input(&p->fmt_ctx);
-    if (p->audio_fmt_ctx)
-        avformat_close_input(&p->audio_fmt_ctx);
+    range_format_close(&p->fmt_ctx);
+    range_format_close(&p->audio_fmt_ctx);
     if (p->video_dec_ctx)
         avcodec_free_context(&p->video_dec_ctx);
     if (p->audio_dec_ctx)
@@ -575,11 +586,13 @@ typedef struct {
     gpointer callback_data;
 } OpenResult;
 
+static void range_format_close(AVFormatContext **fmtp);
+
 static void
 open_result_clear(OpenResult *r)
 {
-    if (r->fmt) avformat_close_input(&r->fmt);
-    if (r->audio_fmt) avformat_close_input(&r->audio_fmt);
+    range_format_close(&r->fmt);
+    range_format_close(&r->audio_fmt);
     if (r->vdec) avcodec_free_context(&r->vdec);
     if (r->adec) avcodec_free_context(&r->adec);
     if (r->sws) { sws_freeContext(r->sws); r->sws = NULL; }
@@ -668,59 +681,651 @@ open_decoder(AVFormatContext *fmt, enum AVMediaType type, int *stream_index,
     return TRUE;
 }
 
+/* ---- Ranged HTTP AVIO -------------------------------------------------
+ * googlevideo URLs from the direct resolver carry rqh=1 and throttle
+ * open-ended requests to ~50 KiB/s, while bounded Range requests run at full
+ * speed.  ffmpeg's http protocol only requests an open-ended range, so this
+ * AVIO streams the file in 8 MiB ranges through libcurl and starts the next
+ * range as soon as the previous one finishes. */
+#define RANGE_IO_CHUNK_BYTES (8 * 1024 * 1024)
+#define RANGE_IO_RING_BYTES  (256 * 1024)
+#define RANGE_IO_MAX_RETRIES 3
+#define RANGE_IO_USER_AGENT \
+    "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0"
+
+typedef struct {
+    gchar *url;
+    FtPlayer *player;
+    gint generation;
+
+    CURLM *multi;
+    CURL *curl;
+    gchar curl_error[CURL_ERROR_SIZE];
+    gint64 total_size;
+    gint64 pos;              /* next byte delivered to ffmpeg */
+    gint64 chunk_start;
+    gint64 chunk_end;        /* exclusive */
+    gint64 recv_pos;         /* next byte expected from current chunk */
+    gint64 chunk_written;
+    gint64 chunk_requested;
+    long http_code;
+    char http_reason[64];
+
+    guint8 *ring;
+    gsize ring_start;
+    gsize ring_end;
+
+    gboolean active;
+    gboolean paused;
+    gboolean completed;
+    gboolean eof;
+    gboolean failed;
+    CURLcode result;
+    gint retries;
+    gchar error[192];
+    gboolean has_error;
+} FtRangeIo;
+
+static gboolean
+range_io_should_abort(FtRangeIo *io)
+{
+    if (!io || !io->player)
+        return FALSE;
+    if (g_atomic_int_get(&io->player->load_generation) != io->generation)
+        return TRUE;
+    return player_interrupt_cb(io->player) != 0;
+}
+
+static void
+range_io_set_error(FtRangeIo *io, const gchar *fmt, ...)
+{
+    if (io->has_error)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    g_vsnprintf(io->error, sizeof(io->error), fmt, ap);
+    va_end(ap);
+    io->has_error = TRUE;
+}
+
+static gint64
+range_url_clen(const gchar *url)
+{
+    const gchar *p = url;
+    while ((p = strstr(p, "clen=")) != NULL) {
+        if (p == url || p[-1] == '?' || p[-1] == '&') {
+            gchar *end = NULL;
+            gint64 v = g_ascii_strtoll(p + 5, &end, 10);
+            if (end && end != p + 5 && v > 0 && v < ((gint64)1 << 40))
+                return v;
+        }
+        p += 5;
+    }
+    return -1;
+}
+
+static int
+range_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                  curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return range_io_should_abort(clientp) ? 1 : 0;
+}
+
+static size_t
+range_header_cb(char *buffer, size_t size, size_t nmemb, void *userdata)
+{
+    FtRangeIo *io = userdata;
+    gsize len = size * nmemb;
+    gchar line[256];
+    gsize copy = MIN(len, sizeof(line) - 1);
+    memcpy(line, buffer, copy);
+    line[copy] = '\0';
+
+    if (g_str_has_prefix(line, "HTTP/")) {
+        const gchar *sp = strchr(line, ' ');
+        if (sp) {
+            gchar *end = NULL;
+            long code = strtol(sp + 1, &end, 10);
+            if (end && end != sp + 1) {
+                io->http_code = code;
+                while (*end == ' ')
+                    end++;
+                gsize rlen = strcspn(end, "\r\n");
+                if (rlen >= sizeof(io->http_reason))
+                    rlen = sizeof(io->http_reason) - 1;
+                memcpy(io->http_reason, end, rlen);
+                io->http_reason[rlen] = '\0';
+            }
+        }
+    } else if (strncasecmp(line, "Content-Range:", 14) == 0) {
+        const gchar *p = line + 14;
+        while (*p == ' ')
+            p++;
+        if (strncasecmp(p, "bytes", 5) == 0) {
+            p += 5;
+            while (*p == ' ')
+                p++;
+            const gchar *slash = strchr(p, '/');
+            if (slash && slash[1] != '*') {
+                gchar *end = NULL;
+                gint64 total = g_ascii_strtoll(slash + 1, &end, 10);
+                if (end && end != slash + 1 && total > 0)
+                    io->total_size = total;
+            }
+        }
+    } else if (strncasecmp(line, "Content-Length:", 15) == 0 &&
+               io->http_code == 200 && io->chunk_start == 0 &&
+               io->total_size < 0) {
+        const gchar *p = line + 15;
+        while (*p == ' ')
+            p++;
+        gchar *end = NULL;
+        gint64 total = g_ascii_strtoll(p, &end, 10);
+        if (end && end != p && total > 0)
+            io->total_size = total;
+    }
+    return len;
+}
+
+static size_t
+range_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    FtRangeIo *io = userdata;
+    gsize len = size * nmemb;
+    if (io->failed || io->eof)
+        return 0;
+    if (len > RANGE_IO_RING_BYTES - io->ring_end) {
+        io->paused = TRUE;
+        return CURL_WRITEFUNC_PAUSE;
+    }
+    memcpy(io->ring + io->ring_end, ptr, len);
+    io->ring_end += len;
+    io->recv_pos += (gint64)len;
+    io->chunk_written += (gint64)len;
+    return len;
+}
+
+static void
+range_io_abort_transfer(FtRangeIo *io)
+{
+    if (io->active && io->multi && io->curl)
+        curl_multi_remove_handle(io->multi, io->curl);
+    io->active = FALSE;
+    io->paused = FALSE;
+    io->completed = FALSE;
+    io->result = CURLE_OK;
+}
+
+static gboolean
+range_io_sleep(FtRangeIo *io, gint ms)
+{
+    for (gint waited = 0; waited < ms; waited += 20) {
+        if (range_io_should_abort(io))
+            return FALSE;
+        g_usleep(20 * 1000);
+    }
+    return !range_io_should_abort(io);
+}
+
+static gboolean
+range_io_start_chunk(FtRangeIo *io)
+{
+    if (io->total_size >= 0 && io->pos >= io->total_size) {
+        io->eof = TRUE;
+        return FALSE;
+    }
+    io->ring_start = io->ring_end = 0;
+    io->chunk_start = io->pos;
+    io->recv_pos = io->pos;
+    io->chunk_written = 0;
+    gint64 end = io->chunk_start + RANGE_IO_CHUNK_BYTES;
+    if (io->total_size >= 0 && end > io->total_size)
+        end = io->total_size;
+    io->chunk_end = end;
+    io->chunk_requested = end - io->chunk_start;
+    io->http_code = 0;
+    io->http_reason[0] = '\0';
+    io->curl_error[0] = '\0';
+    io->result = CURLE_OK;
+    io->completed = FALSE;
+    io->paused = FALSE;
+
+    gchar range[64];
+    g_snprintf(range, sizeof(range),
+               "%" G_GINT64_FORMAT "-%" G_GINT64_FORMAT,
+               io->chunk_start, io->chunk_end - 1L);
+
+    CURL *curl = io->curl;
+    curl_easy_reset(curl);
+    curl_easy_setopt(curl, CURLOPT_URL, io->url);
+    curl_easy_setopt(curl, CURLOPT_RANGE, range);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, range_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, io);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, range_header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, io);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, io->curl_error);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, RANGE_IO_USER_AGENT);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, range_progress_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, io);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+
+    CURLMcode mc = curl_multi_add_handle(io->multi, curl);
+    if (mc != CURLM_OK) {
+        range_io_set_error(io, "curl error: %s", curl_multi_strerror(mc));
+        io->failed = TRUE;
+        return FALSE;
+    }
+    io->active = TRUE;
+    return TRUE;
+}
+
+static int
+range_io_finish_chunk(FtRangeIo *io)
+{
+    io->completed = FALSE;
+    CURLcode result = io->result;
+
+    if (range_io_should_abort(io)) {
+        range_io_abort_transfer(io);
+        return AVERROR_EXIT;
+    }
+
+    if (result == CURLE_OK && io->http_code < 400) {
+        if (io->http_code == 200 && io->chunk_start > 0) {
+            range_io_set_error(io, "server ignored byte range");
+            io->failed = TRUE;
+            return AVERROR(EIO);
+        }
+        if (io->total_size >= 0 && io->recv_pos >= io->total_size) {
+            io->eof = TRUE;
+            io->retries = 0;
+            return 1;
+        }
+        if (io->total_size < 0 && io->chunk_written < io->chunk_requested) {
+            io->eof = TRUE;
+            io->retries = 0;
+            return 1;
+        }
+        if (io->total_size >= 0 && io->recv_pos < io->chunk_end) {
+            if (io->retries < RANGE_IO_MAX_RETRIES) {
+                io->retries++;
+                return 0;
+            }
+            range_io_set_error(io, "stream ended early");
+            io->failed = TRUE;
+            return AVERROR(EIO);
+        }
+        io->retries = 0;
+        return 0;
+    }
+
+    if (result == CURLE_HTTP_RETURNED_ERROR || io->http_code >= 400) {
+        long code = io->http_code;
+        if (code == 416 && io->total_size >= 0 &&
+            io->pos >= io->total_size) {
+            io->eof = TRUE;
+            io->retries = 0;
+            return 1;
+        }
+        gboolean transient = code == 408 || code == 429 || code == 500 ||
+            code == 502 || code == 503 || code == 504;
+        if (transient && io->retries < RANGE_IO_MAX_RETRIES) {
+            io->retries++;
+            if (!range_io_sleep(io, 150 * io->retries))
+                return AVERROR_EXIT;
+            return 0;
+        }
+        range_io_set_error(io, "HTTP %ld%s%s", code,
+                           io->http_reason[0] ? " " : "",
+                           io->http_reason);
+        io->failed = TRUE;
+        return AVERROR(EIO);
+    }
+
+    if (io->retries < RANGE_IO_MAX_RETRIES) {
+        io->retries++;
+        if (!range_io_sleep(io, 150 * io->retries))
+            return AVERROR_EXIT;
+        return 0;
+    }
+    const gchar *detail = io->curl_error[0]
+        ? io->curl_error : curl_easy_strerror(result);
+    range_io_set_error(io, "curl error: %s", detail);
+    io->failed = TRUE;
+    return AVERROR(EIO);
+}
+
+static int
+range_io_fill(FtRangeIo *io)
+{
+    if (io->failed)
+        return AVERROR(EIO);
+    if (io->eof)
+        return AVERROR_EOF;
+
+    for (;;) {
+        if (range_io_should_abort(io)) {
+            range_io_abort_transfer(io);
+            io->ring_start = io->ring_end = 0;
+            return AVERROR_EXIT;
+        }
+
+        if (io->ring_end == io->ring_start) {
+            io->ring_start = io->ring_end = 0;
+            if (!io->active && io->completed) {
+                int ret = range_io_finish_chunk(io);
+                if (ret < 0)
+                    return ret;
+                if (ret > 0)
+                    return AVERROR_EOF;
+            }
+            if (!io->active) {
+                if (io->failed)
+                    return AVERROR(EIO);
+                if (io->eof)
+                    return AVERROR_EOF;
+                if (!range_io_start_chunk(io)) {
+                    if (io->failed)
+                        return AVERROR(EIO);
+                    return AVERROR_EOF;
+                }
+            }
+        }
+
+        if (io->paused && io->active) {
+            curl_easy_pause(io->curl, CURLPAUSE_CONT);
+            io->paused = FALSE;
+        }
+
+        int running = 0;
+        CURLMcode mc = curl_multi_perform(io->multi, &running);
+        if (mc != CURLM_OK) {
+            range_io_set_error(io, "curl error: %s",
+                               curl_multi_strerror(mc));
+            io->failed = TRUE;
+            return AVERROR(EIO);
+        }
+
+        int left = 0;
+        CURLMsg *msg;
+        while ((msg = curl_multi_info_read(io->multi, &left))) {
+            if (msg->msg == CURLMSG_DONE) {
+                io->result = msg->data.result;
+                io->completed = TRUE;
+                if (io->active) {
+                    curl_multi_remove_handle(io->multi, io->curl);
+                    io->active = FALSE;
+                }
+            }
+        }
+
+        if (io->ring_end > io->ring_start)
+            break;
+        if (!io->active)
+            continue;
+        curl_multi_poll(io->multi, NULL, 0, 20, NULL);
+    }
+    return 0;
+}
+
+static int
+range_io_read(void *opaque, uint8_t *buf, int size)
+{
+    FtRangeIo *io = opaque;
+    if (!io || size <= 0)
+        return size == 0 ? 0 : AVERROR(EINVAL);
+
+    /* Fill the whole requested block before returning it.  FFmpeg's
+     * avio_read() treats an error after a short read as a successful short
+     * read, which makes the MP4 demuxer emit a truncated packet flagged
+     * corrupt when a seek aborts a network fill mid-sample.  Accumulating
+     * here lets an abort or failure discard everything copied so far and
+     * propagate as a clean error instead. */
+    int total = 0;
+    while (total < size) {
+        if (range_io_should_abort(io)) {
+            range_io_abort_transfer(io);
+            io->ring_start = io->ring_end = 0;
+            return AVERROR_EXIT;
+        }
+        if (io->ring_end == io->ring_start) {
+            int ret = range_io_fill(io);
+            if (ret < 0) {
+                if (ret == AVERROR_EOF && total > 0)
+                    return total;
+                return ret;
+            }
+        }
+        gsize avail = io->ring_end - io->ring_start;
+        if (avail == 0) {
+            if (total > 0)
+                return total;
+            return AVERROR_EOF;
+        }
+        gsize n = MIN((gsize)(size - total), avail);
+        memcpy(buf + total, io->ring + io->ring_start, n);
+        io->ring_start += n;
+        io->pos += (gint64)n;
+        total += (int)n;
+        if (io->ring_start == io->ring_end)
+            io->ring_start = io->ring_end = 0;
+    }
+    return total;
+}
+
+static gint64
+range_io_seek(void *opaque, gint64 offset, int whence)
+{
+    FtRangeIo *io = opaque;
+    if (!io)
+        return AVERROR(EINVAL);
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE)
+        return io->total_size >= 0 ? io->total_size : AVERROR(ENOSYS);
+
+    gint64 target;
+    switch (whence) {
+    case SEEK_SET:
+        target = offset;
+        break;
+    case SEEK_CUR:
+        target = io->pos + offset;
+        break;
+    case SEEK_END:
+        if (io->total_size < 0)
+            return AVERROR(ENOSYS);
+        target = io->total_size + offset;
+        break;
+    default:
+        return AVERROR(EINVAL);
+    }
+    if (target < 0)
+        return AVERROR(EINVAL);
+    if (io->total_size >= 0 && target > io->total_size)
+        target = io->total_size;
+
+    range_io_abort_transfer(io);
+    io->ring_start = io->ring_end = 0;
+    io->pos = target;
+    io->recv_pos = target;
+    io->eof = FALSE;
+    io->failed = FALSE;
+    io->has_error = FALSE;
+    io->error[0] = '\0';
+    io->retries = 0;
+    return target;
+}
+
+static int
+range_interrupt_cb(void *opaque)
+{
+    return range_io_should_abort(opaque) ? 1 : 0;
+}
+
+static FtRangeIo *
+range_io_new(const gchar *url, FtPlayer *player, gint generation)
+{
+    FtRangeIo *io = g_new0(FtRangeIo, 1);
+    io->url = g_strdup(url);
+    io->player = player;
+    io->generation = generation;
+    io->total_size = range_url_clen(url);
+    io->ring = g_malloc(RANGE_IO_RING_BYTES);
+    io->multi = curl_multi_init();
+    io->curl = curl_easy_init();
+    if (!io->multi || !io->curl) {
+        if (io->curl) curl_easy_cleanup(io->curl);
+        if (io->multi) curl_multi_cleanup(io->multi);
+        g_free(io->ring);
+        g_free(io->url);
+        g_free(io);
+        return NULL;
+    }
+    curl_multi_setopt(io->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, 1L);
+    return io;
+}
+
+static void
+range_io_free(FtRangeIo *io)
+{
+    if (!io)
+        return;
+    if (io->active && io->multi && io->curl)
+        curl_multi_remove_handle(io->multi, io->curl);
+    if (io->curl)
+        curl_easy_cleanup(io->curl);
+    if (io->multi)
+        curl_multi_cleanup(io->multi);
+    g_free(io->ring);
+    g_free(io->url);
+    g_free(io);
+}
+
+static AVIOContext *
+range_avio_new(FtRangeIo *io)
+{
+    guint8 *buf = g_malloc(65536);
+    AVIOContext *pb = avio_alloc_context(buf, 65536, 0, io,
+                                         range_io_read, NULL, range_io_seek);
+    if (!pb) {
+        g_free(buf);
+        return NULL;
+    }
+    pb->seekable = AVIO_SEEKABLE_NORMAL;
+    return pb;
+}
+
+static void
+range_avio_free(AVIOContext *pb)
+{
+    if (!pb)
+        return;
+    FtRangeIo *io = pb->opaque;
+    av_freep(&pb->buffer);
+    avio_context_free(&pb);
+    range_io_free(io);
+}
+
+static void
+range_format_close(AVFormatContext **fmtp)
+{
+    if (!fmtp || !*fmtp)
+        return;
+    AVFormatContext *fmt = *fmtp;
+    AVIOContext *pb = fmt->pb;
+    avformat_close_input(fmtp);
+    range_avio_free(pb);
+}
+
+static const gchar *
+range_io_error_text(AVFormatContext *ctx)
+{
+    if (!ctx || !ctx->pb || !ctx->pb->opaque)
+        return NULL;
+    FtRangeIo *io = ctx->pb->opaque;
+    return io->has_error && io->error[0] ? io->error : NULL;
+}
+
 /* Two attempts absorb a transient DNS/TLS/connect failure without turning a
  * short network blip into a visible playback error. */
 #define OPEN_ATTEMPTS 2
 #define OPEN_RETRY_DELAY_US 450000
 
 static gboolean
-open_http_input_once(const gchar *url, AVFormatContext **out,
-                     const gchar *label, gchar **error)
+open_http_input_once(const gchar *url, FtPlayer *player, gint generation,
+                     AVFormatContext **out, const gchar *label,
+                     gchar **error)
 {
     *out = NULL;
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "user_agent",
-                "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0", 0);
-    av_dict_set(&opts, "reconnect", "1", 0);
-    av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    av_dict_set(&opts, "reconnect_on_network_error", "1", 0);
-    av_dict_set(&opts, "reconnect_on_http_error",
-                "408,429,500,502,503,504", 0);
-    av_dict_set(&opts, "reconnect_delay_max", "4", 0);
-    av_dict_set(&opts, "reconnect_max_retries", "3", 0);
-    av_dict_set(&opts, "reconnect_delay_total_max", "15", 0);
-    av_dict_set(&opts, "timeout", "12000000", 0);     /* microseconds */
-    av_dict_set(&opts, "rw_timeout", "12000000", 0);  /* network I/O stall */
+    ensure_network_init();
 
-    /* A larger probe window costs a little startup time but copes with
-     * high-bitrate ladders whose stream metadata is split across several
-     * reads; the big I/O buffer keeps the CDN response from stalling. */
-    av_dict_set(&opts, "buffer_size", "16777216", 0);
-    av_dict_set(&opts, "probesize", "1048576", 0);
-    av_dict_set(&opts, "analyzeduration", "1000000", 0);
+    FtRangeIo *io = range_io_new(url, player, generation);
+    if (!io) {
+        *error = g_strdup_printf("cannot open %s (failed to init HTTP client)",
+                                 label);
+        return FALSE;
+    }
+    AVIOContext *pb = range_avio_new(io);
+    if (!pb) {
+        range_io_free(io);
+        *error = g_strdup_printf("cannot open %s (out of memory)", label);
+        return FALSE;
+    }
 
-    int ret = avformat_open_input(out, url, NULL, &opts);
-    av_dict_free(&opts);
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt) {
+        range_avio_free(pb);
+        *error = g_strdup_printf("cannot open %s (out of memory)", label);
+        return FALSE;
+    }
+    fmt->pb = pb;
+    /* A seek or stop aborts an in-flight range request so the reader leaves
+     * av_read_frame() promptly.  FFmpeg may already have copied part of the
+     * sample into its packet buffer when that abort arrives and returns it
+     * flagged corrupt; drop those partial packets instead of handing a
+     * truncated frame to the decoder. */
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_DISCARD_CORRUPT;
+    fmt->probesize = 1048576;
+    fmt->max_analyze_duration = 1000000;
+    fmt->interrupt_callback.callback = range_interrupt_cb;
+    fmt->interrupt_callback.opaque = io;
+
+    int ret = avformat_open_input(&fmt, url, NULL, NULL);
     if (ret < 0) {
         gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
         av_strerror(ret, errbuf, sizeof(errbuf));
-        *error = g_strdup_printf("cannot open %s (%s)", label, errbuf);
+        const gchar *detail = io->has_error && io->error[0]
+            ? io->error : errbuf;
+        *error = g_strdup_printf("cannot open %s (%s)", label, detail);
+        range_avio_free(pb);
         return FALSE;
     }
 
-    if (avformat_find_stream_info(*out, NULL) < 0) {
-        *error = g_strdup_printf("cannot read %s info", label);
-        avformat_close_input(out);
+    if (avformat_find_stream_info(fmt, NULL) < 0) {
+        const gchar *detail = io->has_error && io->error[0]
+            ? io->error : "cannot read stream info";
+        *error = g_strdup_printf("cannot read %s info (%s)", label, detail);
+        range_format_close(&fmt);
         return FALSE;
     }
+    *out = fmt;
     return TRUE;
 }
 
 /* Opens one HTTP(S) input and reads its stream info.  Used for the video (or
  * muxed) URL and, for adaptive quality, the audio-only URL. */
 static gboolean
-open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
-                gchar **error)
+open_http_input(const gchar *url, FtPlayer *player, gint generation,
+                AVFormatContext **out, const gchar *label, gchar **error)
 {
     gchar *last_error = NULL;
 
@@ -728,8 +1333,13 @@ open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
         g_clear_pointer(&last_error, g_free);
         if (attempt > 0)
             g_usleep(OPEN_RETRY_DELAY_US);
-        if (open_http_input_once(url, out, label, &last_error))
+        if (open_http_input_once(url, player, generation, out, label,
+                                 &last_error))
             return TRUE;
+        /* A 4xx rejection from the CDN cannot recover by hammering the same
+         * signed URL; let the caller refresh it instead. */
+        if (last_error && strstr(last_error, "HTTP 4"))
+            break;
         if (attempt + 1 < OPEN_ATTEMPTS)
             g_message("%s open failed (%s); retrying", label, last_error);
     }
@@ -740,6 +1350,8 @@ open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
 
 typedef struct {
     const gchar *url;
+    FtPlayer *player;
+    gint generation;
     const gchar *label;
     AVFormatContext *fmt;
     gchar *error;
@@ -750,7 +1362,8 @@ static gpointer
 open_input_job(gpointer data)
 {
     InputOpenJob *job = data;
-    job->ok = open_http_input(job->url, &job->fmt, job->label, &job->error);
+    job->ok = open_http_input(job->url, job->player, job->generation,
+                              &job->fmt, job->label, &job->error);
     return NULL;
 }
 
@@ -767,6 +1380,8 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
      * both at once so the audio connection does not add to startup latency. */
     InputOpenJob audio_job = {
         .url = r->audio_url,
+        .player = r->player,
+        .generation = (gint)r->generation,
         .label = "audio stream",
     };
     GThread *audio_thread = r->audio_url
@@ -774,7 +1389,8 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
         : NULL;
 
     gboolean video_ok =
-        open_http_input(r->url, &r->fmt, "video stream", &r->error);
+        open_http_input(r->url, r->player, (gint)r->generation, &r->fmt,
+                        "video stream", &r->error);
 
     if (audio_thread)
         g_thread_join(audio_thread);
@@ -891,7 +1507,7 @@ open_done(GObject *source, GAsyncResult *res, gpointer user_data)
 
     /* A newer load or stop happened while opening.  Report an error so
      * callers can release their references. */
-    if (r->generation != p->load_generation) {
+    if (r->generation != (guint)g_atomic_int_get(&p->load_generation)) {
         open_result_clear(r);
         if (r->callback)
             r->callback(FALSE, "cancelled", r->callback_data);
@@ -1010,7 +1626,7 @@ player_load_async(FtPlayer *player, const gchar *stream_url,
     r->player = player;
     r->url = g_strdup(stream_url);
     r->audio_url = g_strdup(audio_url);
-    r->generation = player->load_generation;
+    r->generation = (guint)g_atomic_int_get(&player->load_generation);
     r->video_index = -1;
     r->audio_index = -1;
     r->callback = callback;
@@ -1059,7 +1675,7 @@ ft_player_load(FtPlayer *player, const gchar *stream_url,
     OpenResult r = { 0 };
     r.player = player;
     r.url = (gchar *)stream_url;
-    r.generation = player->load_generation;
+    r.generation = (guint)g_atomic_int_get(&player->load_generation);
     r.video_index = -1;
     r.audio_index = -1;
     open_worker(NULL, NULL, &r, NULL);
@@ -1128,6 +1744,24 @@ ft_player_play(FtPlayer *p)
     if (!p->fmt_ctx || !p->packet)
         return;
 
+    /* A decode/reader failure leaves a finished SDL thread handle behind.
+     * Tear that down and start a fresh decode generation instead of silently
+     * accepting PLAYING with no thread behind it. */
+    if (p->state == FT_PLAYER_ERROR) {
+        gdouble target = ft_player_get_position(p);
+        if (!(target >= 0))
+            target = 0;
+        if (p->duration > 0 && target > p->duration)
+            target = p->duration;
+        player_recover_from_error(p, target);
+        p->state = FT_PLAYER_PLAYING;
+        if (p->audio_opened && !g_atomic_int_get(&p->await_first_frame))
+            SDL_PauseAudioDevice(p->audio_dev, 0);
+        if (!p->thread)
+            ft_player_start_decode(p);
+        return;
+    }
+
     /* Re-anchor the fallback clock at the resume position, or the pause would
      * be counted as playback time and video frames would race. */
     gboolean was_paused = p->state == FT_PLAYER_PAUSED;
@@ -1168,7 +1802,7 @@ ft_player_stop(FtPlayer *p)
 {
     if (!p) return;
 
-    p->load_generation++;
+    g_atomic_int_inc(&p->load_generation);
 
     p->quit = TRUE;
     g_mutex_lock(&p->read_lock);
@@ -1224,6 +1858,16 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
     if (p->perf_enabled)
         g_message("PLAYER seek requested  %.2fs  state=%d  pos=%.2fs",
                   seconds, p->state, ft_player_get_position(p));
+
+    /* Seeking after a decode/reader error must also recover the dead thread
+     * and reader state, otherwise the seek is accepted but never processed. */
+    if (p->state == FT_PLAYER_ERROR) {
+        player_recover_from_error(p, seconds);
+        p->state = FT_PLAYER_PLAYING;
+        if (!p->thread)
+            ft_player_start_decode(p);
+        return;
+    }
 
     /* The decode thread exits at EOF; join it so a seek can start a new one. */
     if (p->state == FT_PLAYER_ENDED && p->thread) {
@@ -2231,6 +2875,71 @@ player_join_readers(FtPlayer *p)
     }
     g_clear_pointer(&p->reader_video, g_free);
     g_clear_pointer(&p->reader_audio, g_free);
+}
+
+/* Main thread only.  Rewinds the demux/decode state after FT_PLAYER_ERROR
+ * without closing the HTTP inputs, so a retry or seek can start a fresh decode
+ * thread at target.  Mirrors the thread/reader cleanup done by stop(). */
+static void
+player_recover_from_error(FtPlayer *p, gdouble target)
+{
+    if (!p)
+        return;
+
+    p->quit = TRUE;
+    g_mutex_lock(&p->read_lock);
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
+
+    if (p->thread) {
+        SDL_WaitThread(p->thread, NULL);
+        p->thread = NULL;
+    }
+    player_join_readers(p);
+    p->quit = FALSE;
+
+    g_mutex_lock(&p->read_lock);
+    p->reader_paused = FALSE;
+    p->reader_abort = FALSE;
+    p->read_error = FALSE;
+    p->seeking_now = FALSE;
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
+
+    if (p->frame_idle_id > 0) {
+        g_source_remove(p->frame_idle_id);
+        p->frame_idle_id = 0;
+    }
+    g_mutex_lock(&p->frame_lock);
+    p->frame_posted = FALSE;
+    p->front_is_post_seek = FALSE;
+    g_mutex_unlock(&p->frame_lock);
+
+    player_flush_packets(p);
+    if (p->video_dec_ctx) avcodec_flush_buffers(p->video_dec_ctx);
+    if (p->audio_dec_ctx) avcodec_flush_buffers(p->audio_dec_ctx);
+    if (p->swr_ctx) swr_convert(p->swr_ctx, NULL, 0, NULL, 0);
+
+    if (p->audio_opened) {
+        g_mutex_lock(&p->audio_lock);
+        if (p->speed_stream)
+            SDL_AudioStreamClear(p->speed_stream);
+        SDL_ClearQueuedAudio(p->audio_dev);
+        g_mutex_unlock(&p->audio_lock);
+        SDL_PauseAudioDevice(p->audio_dev, 1);
+    }
+    g_atomic_int_set(&p->await_first_frame,
+                     p->video_stream_index >= 0 ? 1 : 0);
+
+    p->audio_clock = target;
+    p->video_clock = target;
+    p->external_clock = target;
+    p->sync_start_us = g_get_monotonic_time();
+    p->sync_start_pts = target;
+    p->last_resync_us = g_get_monotonic_time();
+    player_set_seek_skip_until(p, target);
+    player_request_seek(p, target);
+    g_clear_pointer(&p->last_error, g_free);
 }
 
 static gboolean

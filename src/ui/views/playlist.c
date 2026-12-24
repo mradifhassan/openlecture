@@ -17,10 +17,14 @@ typedef struct {
     FtPlaylist *playlist;   /* owned copy of the playlist being shown */
     GtkWidget *title;
     GtkWidget *count;
+    GtkWidget *save_btn;
+    GtkWidget *delete_btn;
     GtkWidget *grid;
     GtkWidget *grid_wrap;
     FtCardPool *pool;
 } PlaylistViewData;
+
+static void playlist_sync(PlaylistViewData *d);
 
 static void
 playlist_view_data_free(gpointer user_data)
@@ -72,6 +76,33 @@ on_playlist_back_clicked(GtkButton *btn, gpointer user_data)
 }
 
 static void
+on_playlist_save_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    PlaylistViewData *d = user_data;
+    if (!d->playlist || !d->playlist->id)
+        return;
+    if (ft_app_save_user_playlist(d->app, d->playlist))
+        playlist_sync(d);
+}
+
+static void
+on_playlist_delete_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    PlaylistViewData *d = user_data;
+    if (!d->playlist || !d->playlist->id)
+        return;
+    if (!ft_app_delete_user_playlist(d->app, d->playlist->id))
+        return;
+
+    ft_app_clear_selected_playlist(d->app);
+    d->app->active_view = FT_VIEW_LIBRARY;
+    ft_app_render(d->app);
+    ft_router_sync_hash(d->app);
+}
+
+static void
 playlist_sync(PlaylistViewData *d)
 {
     FtPlaylist *p = d->playlist;
@@ -84,6 +115,14 @@ playlist_sync(PlaylistViewData *d)
     gchar *count_text = count ? g_strdup_printf("%u videos", count) : g_strdup("");
     gtk_label_set_text(GTK_LABEL(d->count), count_text);
     g_free(count_text);
+
+    if (d->delete_btn) {
+        gboolean user_pl = p && p->id &&
+            ft_app_is_user_playlist(d->app, p->id);
+        gtk_widget_set_visible(d->delete_btn, user_pl);
+        if (d->save_btn)
+            gtk_widget_set_visible(d->save_btn, p && p->id && !user_pl);
+    }
 
     ft_card_pool_sync(d->grid, d->pool, p ? p->videos : NULL);
 }
@@ -146,6 +185,20 @@ ft_view_playlist_new(FtApp *app, FtPlaylist *playlist)
     gtk_label_set_xalign(GTK_LABEL(d->count), 0);
     gtk_widget_set_opacity(d->count, 0.7);
     gtk_box_append(GTK_BOX(header), d->count);
+
+    d->save_btn = gtk_button_new_with_label("Save playlist");
+    gtk_widget_set_halign(d->save_btn, GTK_ALIGN_END);
+    gtk_widget_set_visible(d->save_btn, FALSE);
+    g_signal_connect(d->save_btn, "clicked",
+                     G_CALLBACK(on_playlist_save_clicked), d);
+    gtk_box_append(GTK_BOX(header), d->save_btn);
+
+    d->delete_btn = gtk_button_new_with_label("Delete playlist");
+    gtk_widget_set_halign(d->delete_btn, GTK_ALIGN_END);
+    gtk_widget_set_visible(d->delete_btn, FALSE);
+    g_signal_connect(d->delete_btn, "clicked",
+                     G_CALLBACK(on_playlist_delete_clicked), d);
+    gtk_box_append(GTK_BOX(header), d->delete_btn);
 
     d->grid = gtk_flow_box_new();
     gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(d->grid), 5);

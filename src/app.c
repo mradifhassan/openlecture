@@ -42,6 +42,8 @@ ft_app_init(FtApp *app)
 
     app->watch_video = NULL;
     app->watch_history_stack = NULL;
+    app->nav_back_stack = NULL;
+    app->user_playlists = NULL;
     app->description_expanded = FALSE;
 
     app->playlist_autoplay = TRUE;
@@ -75,16 +77,6 @@ ft_app_init(FtApp *app)
     app->user_name = NULL;
     app->privacy_shield = TRUE;
 
-    FtStorage storage;
-    gchar *db_path = ft_storage_default_path();
-    if (ft_storage_open(db_path, &storage)) {
-        GList *channel_ids = NULL;
-        ft_storage_load_channels(&storage, &channel_ids);
-        g_list_free_full(channel_ids, g_free);
-        ft_storage_close(&storage);
-    }
-    g_free(db_path);
-
     GHashTable *builtin = ft_catalog_get_builtin_catalog();
     GHashTableIter iter;
     gpointer key, value;
@@ -94,6 +86,97 @@ ft_app_init(FtApp *app)
     }
     /* The builtin table itself is intentionally leaked once; its values are
      * now owned by data_cache. */
+
+    gchar *saved_route = NULL;
+    FtStorage storage;
+    gchar *db_path = ft_storage_default_path();
+    if (ft_storage_open(db_path, &storage)) {
+        GList *channel_ids = NULL;
+        if (ft_storage_load_channels(&storage, &channel_ids) && channel_ids)
+            ft_catalog_set_subscribed_channel_ids(channel_ids);
+        else
+            ft_catalog_set_subscribed_channel_ids(NULL);
+        g_list_free_full(channel_ids, g_free);
+
+        GHashTable *cached = NULL;
+        if (ft_storage_load_catalog_cache(&storage, &cached) && cached) {
+            GHashTableIter citer;
+            gpointer ckey, cvalue;
+            g_hash_table_iter_init(&citer, cached);
+            while (g_hash_table_iter_next(&citer, &ckey, &cvalue)) {
+                FtCatalog *cat = cvalue;
+                FtCatalog *existing = g_hash_table_lookup(app->data_cache,
+                                                          cat->channel_id);
+                if (!existing) {
+                    FtCatalog *copy = ft_catalog_new(cat->channel_id);
+                    for (GList *l = cat->videos; l; l = l->next)
+                        copy->videos = g_list_append(copy->videos,
+                                                    ft_video_copy(l->data));
+                    for (GList *l = cat->playlists; l; l = l->next)
+                        copy->playlists = g_list_append(copy->playlists,
+                                                       ft_playlist_copy(l->data));
+                    g_hash_table_insert(app->data_cache,
+                                        g_strdup(cat->channel_id), copy);
+                    continue;
+                }
+                for (GList *l = cat->videos; l; l = l->next) {
+                    FtVideo *v = l->data;
+                    gboolean found = FALSE;
+                    for (GList *e = existing->videos; e; e = e->next) {
+                        FtVideo *ev = e->data;
+                        if (g_strcmp0(ev->id, v->id) == 0) { found = TRUE; break; }
+                    }
+                    if (!found)
+                        existing->videos = g_list_prepend(existing->videos,
+                                                          ft_video_copy(v));
+                }
+                for (GList *l = cat->playlists; l; l = l->next) {
+                    FtPlaylist *p = l->data;
+                    gboolean found = FALSE;
+                    for (GList *e = existing->playlists; e; e = e->next) {
+                        FtPlaylist *ep = e->data;
+                        if (g_strcmp0(ep->id, p->id) == 0) { found = TRUE; break; }
+                    }
+                    if (!found)
+                        existing->playlists = g_list_append(
+                            existing->playlists, ft_playlist_copy(p));
+                }
+            }
+            g_hash_table_destroy(cached);
+        }
+
+        app->user_playlists = ft_storage_load_playlists(&storage);
+        ft_storage_load_last_route(&storage, &saved_route);
+        ft_storage_close(&storage);
+    }
+    g_free(db_path);
+
+    if (saved_route && *saved_route) {
+        FtRoute *route = ft_router_parse_route(saved_route);
+        if (route) {
+            ft_router_apply_route(app, route, TRUE);
+            ft_router_free_route(route);
+        }
+    }
+    g_free(saved_route);
+}
+
+/* Flush channel subscriptions and cached catalog data before teardown. */
+static void
+save_app_persistence(FtApp *app)
+{
+    if (!app)
+        return;
+    gchar *db_path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(db_path, &storage)) {
+        GList *chans = ft_catalog_get_subscribed_channels();
+        ft_storage_save_channels(&storage, chans);
+        g_list_free_full(chans, (GDestroyNotify)ft_channel_free);
+        ft_storage_save_catalog_cache(&storage, app->data_cache);
+        ft_storage_close(&storage);
+    }
+    g_free(db_path);
 }
 
 void
@@ -103,6 +186,8 @@ ft_app_free(FtApp *app)
         g_source_remove(app->search_debounce_id);
         app->search_debounce_id = 0;
     }
+    save_app_persistence(app);
+
     g_clear_pointer(&app->selected_channel_id, g_free);
     g_clear_pointer(&app->channel_tab, g_free);
     g_clear_pointer(&app->search_query, g_free);
@@ -112,14 +197,17 @@ ft_app_free(FtApp *app)
     g_clear_pointer(&app->watch_video, ft_video_free);
     g_clear_pointer(&app->selected_playlist, ft_playlist_free);
     g_list_free(app->watch_history_stack); /* borrowed refs only */
+    ft_router_clear_history(app);
+    g_list_free_full(app->user_playlists, (GDestroyNotify)ft_playlist_free);
+    app->user_playlists = NULL;
 
     if (app->isolated_video_data) ft_video_free(app->isolated_video_data);
 
     g_hash_table_destroy(app->data_cache);
     g_hash_table_destroy(app->related_engines);
 
-    g_list_free(app->all_videos_cache);
-    g_list_free(app->all_playlists_cache);
+    g_list_free_full(app->all_videos_cache, (GDestroyNotify)ft_video_free);
+    g_list_free_full(app->all_playlists_cache, (GDestroyNotify)ft_playlist_free);
 
     if (app->player) ft_player_free(app->player);
 }
@@ -507,7 +595,10 @@ ft_app_render_body(FtApp *app)
                 }
             }
             if (app->player && view != FT_VIEW_SEARCH) {
-                ft_view_watch_save_progress(app);
+                if (g_strcmp0(current, "isolated") == 0)
+                    ft_view_isolated_save_progress(app);
+                else
+                    ft_view_watch_save_progress(app);
                 ft_player_stop(app->player);
             }
         }
@@ -764,6 +855,10 @@ ft_app_foreach_cached_playlist(FtApp *app, FtPlaylistVisitFunc func,
                 return;
         }
     }
+    for (GList *l = app->user_playlists; l; l = l->next) {
+        if (!func(l->data, user_data))
+            return;
+    }
 }
 
 /* These are not cached: callers free the returned lists, and handing out
@@ -806,7 +901,90 @@ ft_app_get_all_cached_playlists(FtApp *app)
             all = g_list_append(all, copy);
         }
     }
+    for (GList *l = app->user_playlists; l; l = l->next) {
+        FtPlaylist *copy = ft_playlist_copy(l->data);
+        ft_app_enrich_playlist(app, copy);
+        all = g_list_append(all, copy);
+    }
     return all;
+}
+
+gboolean
+ft_app_is_user_playlist(FtApp *app, const gchar *playlist_id)
+{
+    if (!app || !playlist_id)
+        return FALSE;
+    for (GList *l = app->user_playlists; l; l = l->next) {
+        FtPlaylist *p = l->data;
+        if (p && g_strcmp0(p->id, playlist_id) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+gboolean
+ft_app_save_user_playlist(FtApp *app, FtPlaylist *playlist)
+{
+    g_return_val_if_fail(app != NULL, FALSE);
+    if (!playlist || !playlist->id || !*playlist->id)
+        return FALSE;
+
+    FtPlaylist *copy = ft_playlist_copy(playlist);
+    if (!copy)
+        return FALSE;
+
+    gboolean replaced = FALSE;
+    for (GList *l = app->user_playlists; l; l = l->next) {
+        FtPlaylist *existing = l->data;
+        if (existing && g_strcmp0(existing->id, copy->id) == 0) {
+            ft_playlist_free(existing);
+            l->data = copy;
+            replaced = TRUE;
+            break;
+        }
+    }
+    if (!replaced)
+        app->user_playlists = g_list_append(app->user_playlists, copy);
+
+    gboolean saved = FALSE;
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        saved = ft_storage_save_playlist(&storage, copy);
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    ft_app_bump_revision(app);
+    return saved;
+}
+
+gboolean
+ft_app_delete_user_playlist(FtApp *app, const gchar *playlist_id)
+{
+    g_return_val_if_fail(app != NULL && playlist_id != NULL, FALSE);
+
+    gboolean removed = FALSE;
+    for (GList *l = app->user_playlists; l; l = l->next) {
+        FtPlaylist *p = l->data;
+        if (p && g_strcmp0(p->id, playlist_id) == 0) {
+            app->user_playlists = g_list_delete_link(app->user_playlists, l);
+            ft_playlist_free(p);
+            removed = TRUE;
+            break;
+        }
+    }
+
+    gboolean deleted = FALSE;
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        deleted = ft_storage_delete_playlist(&storage, playlist_id);
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    if (removed || deleted)
+        ft_app_bump_revision(app);
+    return removed || deleted;
 }
 
 FtPlaylist *
